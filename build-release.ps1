@@ -7,6 +7,7 @@ if (-not (Test-Path -LiteralPath 'engine\lpac.exe')) {
 & $python -m pip --disable-pip-version-check install 'pyinstaller==6.22.3'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $python -m PyInstaller --noconfirm --onedir --windowed --name 'SIM Deck' `
+    --additional-hooks-dir hooks `
     --icon 'icons\manager.ico' --add-data 'icons:icons' --add-data 'windows_cellular.ps1:.' `
     --add-binary 'engine\lpac.exe:engine' sim_deck.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

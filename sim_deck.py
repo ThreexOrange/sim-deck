@@ -248,6 +248,15 @@ def main():
         root.withdraw()
     deck = Deck(root, engine, autoscan=not smoke)
     if smoke:
+        import cv2
+        import numpy as np
+        import zxingcpp
+        from scanner import esim_codes
+
+        sample = "LPA:1$example.org$TEST-42"
+        symbol = zxingcpp.create_barcode(sample, zxingcpp.BarcodeFormat.QRCode)
+        matrix = np.asarray(zxingcpp.write_barcode_to_image(symbol, scale=5))
+        assert esim_codes(cv2.cvtColor(matrix, cv2.COLOR_GRAY2BGR)) == {sample}
         regular = CardEntry(Endpoint("pcsc", "Test", "Test"), "普通卡", "+1234567890", "89123456789012345678")
         esim = CardEntry(Endpoint("at", "COM42", "Test Modem"), "eUICC", eid="89000000000000000000000000000000")
         deck.render([regular, esim])
