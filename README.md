@@ -1,0 +1,39 @@
+# SIM Deck
+
+SIM Deck 是 Windows 上的开源 SIM 卡管理器。启动后它会自动查找 SIM 卡，并把同一张卡经不同接口出现的记录合并。普通 SIM 显示供应商、号码和图标，有可访问的 eUICC 时可打开套餐列表。
+
+## 安装与使用
+
+1. 从 [Releases](https://github.com/ThreexOrange/sim-deck/releases) 下载 Windows x64 压缩包并完整解压。
+2. 启动 `SIM Deck.exe`。连接支持的调制解调器或 PC/SC 读卡器，卡片会出现在首页。
+3. 打开 eUICC 卡片，可用摄像头、框选屏幕或手动输入来录入套餐。程序会读出运营商返回的 ICCID，与卡内套餐查重。新写入的套餐保持停用，点击 **设为当前使用** 并确认才切换。
+
+显示名称可以在本机更改。优先使用套餐内的品牌图标，缺少图标时以运营商名称的缩写显示。号码只有在卡片、驱动或运营商提供时才能显示；ICCID 尾号用于区分卡片。
+
+## 设备支持
+
+| Windows 提供的接口 | 可以使用的功能 |
+| --- | --- |
+| 调制解调器的 AT 串口 | 读取 SIM。提供标准 CCHO/CGLA 或 CSIM 逻辑通道时可管理 SGP.22 eUICC。发现不了通用名称的 AT 端口时可在串口设置中指定 COM 号。 |
+| PC/SC 兼容的接触式读卡器 | 尝试读取 ISO 7816 SIM 的卡号和可选号码字段。读卡器和卡都允许逻辑通道时可管理 SGP.22 eUICC。 |
+| Windows 蜂窝网络 | 列出系统可读的订户及号码。仅由 Windows 管理的原生 eSIM 使用 Windows 蜂窝网络设置。 |
+
+软件按接口与能力检测，支持情况取决于硬件、驱动、卡片和运营商。已验证的实机组合为 RM500U-CNV 与 9eSIM B1，PC/SC 和其他机型仍需要实机验证。未暴露给应用的独立卡槽不会出现在列表中。单次激活码如果在返回套餐资料前就被运营商拒绝，应用只能说明该码可能已使用或已失效。
+
+扫码图片在本机解码。录入时通过 HTTPS 向激活码里的 SM-DP+ 服务器请求套餐，不上传卡片清单给 SIM Deck。显示名称、端口设置及激活码指纹保存在当前用户的 `LocalAppData\SIM Deck`，实际套餐存储在卡内。
+
+## 从源码运行
+
+需要 64 位 Windows、Python 3.14 及 Tk。把发布包所带的 `lpac.exe` 放在 `engine`，也可在 WSL 中用 CMake 和 x86-64 MinGW 运行 `bash ./build-engine.sh` 重建。[lpac](https://github.com/estkme-group/lpac/tree/v2.3.0) 基于 SGP.22 进行套餐管理，仓库里的构建脚本将上游 stdio 修复回移到了 2.3.0。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe sim_deck.py
+```
+
+运行 `build-release.ps1` 可打包 Windows 发行版。源码使用 AGPL-3.0，发布包中的第三方许可证位于 `licenses`。
+
+## English overview
+
+SIM Deck is a Windows desktop manager for physical SIMs and SGP.22 eUICCs. It discovers modem AT ports, PC/SC readers and Windows Mobile Broadband accounts. It lists ordinary SIMs and opens a dedicated profile manager for accessible eUICCs. Import from a camera, an on-screen QR region, or a pasted activation code. Imports check for duplicates and remain disabled until explicitly enabled. Windows-managed eSIMs without a direct card interface are handled by Windows Settings. The current interface is in Chinese.

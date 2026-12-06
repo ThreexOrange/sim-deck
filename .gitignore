@@ -1,0 +1,17 @@
+/.venv/
+/__pycache__/
+**/__pycache__/
+/.pytest_cache/
+/engine/
+/build/
+/dist/
+/release/
+/*.spec
+/*.lnk
+*.pyc
+
+# These files must never be published as source or release assets.
+/profiles.json
+/ports.json
+/carrier-icons/
+*.env
