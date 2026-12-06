@@ -1,3 +1,5 @@
+param([string]$DistDirectory = 'dist')
+
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
@@ -7,12 +9,12 @@ if (-not (Test-Path -LiteralPath 'engine\lpac.exe')) {
 & $python -m pip --disable-pip-version-check install 'pyinstaller==6.22.3'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $python -m PyInstaller --noconfirm --onedir --windowed --name 'SIM Deck' `
-    --additional-hooks-dir hooks `
+    --distpath $DistDirectory --additional-hooks-dir hooks `
     --icon 'icons\manager.ico' --add-data 'icons:icons' --add-data 'windows_cellular.ps1:.' `
     --add-binary 'engine\lpac.exe:engine' sim_deck.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$bundle = Join-Path $PSScriptRoot 'dist\SIM Deck'
+$bundle = Join-Path (Resolve-Path -LiteralPath $DistDirectory).Path 'SIM Deck'
 $licenses = Join-Path $bundle 'licenses'
 New-Item -ItemType Directory -Path $licenses -Force | Out-Null
 Copy-Item -LiteralPath 'LICENSE','README.md' -Destination $bundle

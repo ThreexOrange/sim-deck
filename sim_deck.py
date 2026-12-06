@@ -208,6 +208,7 @@ class Deck:
         else:
             manager.show_profiles((card.eid, card.profiles))
             manager.status.set("请选择套餐或添加新的 eSIM。")
+        return manager
 
     def return_home(self):
         self.details = None
@@ -257,15 +258,39 @@ def main():
         matrix = np.asarray(zxingcpp.write_barcode_to_image(symbol, scale=5))
         assert esim_codes(cv2.cvtColor(matrix, cv2.COLOR_GRAY2BGR)) == {sample}
         regular = CardEntry(Endpoint("pcsc", "Test", "Test"), "普通卡", "+1234567890", "89123456789012345678")
-        esim = CardEntry(Endpoint("at", "COM42", "Test Modem"), "eUICC", eid="89000000000000000000000000000000")
+        profiles = [
+            {"iccid": "89123456789012345679", "profileState": "enabled", "serviceProviderName": "Active"},
+            {"iccid": "89123456789012345680", "profileState": "disabled", "serviceProviderName": "Standby"},
+        ]
+        esim = CardEntry(Endpoint("at", "COM42", "Test Modem"), "eUICC",
+                         eid="89000000000000000000000000000000", profiles=profiles)
         deck.render([regular, esim])
         assert len(deck.cards) == 2 and len(deck.tiles) == 1
-        deck.open_detail(esim)
-        assert deck.details is not None
-        root.update_idletasks()
+        for scaling in (96 / 72, 144 / 72):
+            root.tk.call("tk", "scaling", scaling)
+            manager = deck.open_detail(esim)
+            detail = manager.root
+            detail.attributes("-alpha", 0)
+            for geometry in ("850x560", "650x450"):
+                detail.geometry(geometry)
+                detail.update()
+                assert manager.table.winfo_height() > 75
+                for button in (manager.rename_button, manager.switch_button):
+                    assert button.winfo_ismapped() and button.winfo_height() > 1
+                    assert detail.winfo_rootx() <= button.winfo_rootx()
+                    assert button.winfo_rootx() + button.winfo_width() <= detail.winfo_rootx() + detail.winfo_width()
+                    assert button.winfo_rooty() + button.winfo_height() <= manager.table.winfo_rooty()
+            for selection, permit_rename, permit_switch in ((None, False, False), (profiles[0], True, False), (profiles[1], True, True)):
+                if selection:
+                    manager.table.selection_set(selection["iccid"])
+                manager.update_buttons()
+                assert manager.rename_button.instate(["!disabled"]) == permit_rename
+                assert manager.switch_button.instate(["!disabled"]) == permit_switch
+            detail.destroy()
+            deck.details = None
         root.destroy()
         if sys.stdout:
-            print("Inventory and eUICC detail UI passed")
+            print("Inventory, QR, and eUICC toolbar visibility/selection tests passed")
         return
     root.mainloop()
 

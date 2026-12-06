@@ -83,6 +83,7 @@ class Manager:
         self.busy = False
         self.device_text = tk.StringVar(value="正在读取实体卡…")
         self.status = tk.StringVar(value="正在读取卡片…")
+        self.action_hint = tk.StringVar(value="请先选择一个套餐。")
         self.root.configure(bg=BG)
         self.root.title("SIM Deck · eSIM 套餐")
         if (BASE / "icons" / "manager.ico").exists():
@@ -129,8 +130,20 @@ class Manager:
         self.menu.add_command(label="摄像头扫码", command=lambda: self.scan(CameraSelection))
         self.menu.add_command(label="屏幕框选二维码", command=lambda: self.scan(ScreenSelection))
 
+        profile_actions = ttk.Frame(frame)
+        profile_actions.pack(fill="x", pady=(0, 10))
+        self.rename_button = ttk.Button(profile_actions, text="修改名称", command=self.rename)
+        self.rename_button.pack(side="left")
+        self.switch_button = ttk.Button(profile_actions, text="设为当前使用", style="Accent.TButton", command=self.switch)
+        self.switch_button.pack(side="left", padx=8)
+        ttk.Label(profile_actions, textvariable=self.action_hint, style="Muted.TLabel").pack(side="left", padx=(4, 0))
+
+        footer = ttk.Frame(frame)
+        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel", wraplength=560).pack(side="left")
+
         listing = ttk.Frame(frame)
-        listing.pack(fill="both", expand=True)
+        listing.pack(side="top", fill="both", expand=True)
         self.table = ttk.Treeview(listing, columns=("provider", "state", "iccid"), selectmode="browse")
         self.table.heading("#0", text="套餐名称", anchor="w")
         self.table.heading("provider", text="供应商", anchor="w")
@@ -147,13 +160,6 @@ class Manager:
         self.table.bind("<<TreeviewSelect>>", lambda _: self.update_buttons())
         self.table.tag_configure("enabled", foreground=TEAL)
 
-        footer = ttk.Frame(frame)
-        footer.pack(fill="x", pady=(13, 0))
-        self.switch_button = ttk.Button(footer, text="设为当前使用", style="Accent.TButton", command=self.switch)
-        self.switch_button.pack(side="right")
-        self.rename_button = ttk.Button(footer, text="修改名称", command=self.rename)
-        self.rename_button.pack(side="right", padx=8)
-        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel", wraplength=390).pack(side="left")
         self.update_buttons()
 
     def selected(self):
@@ -168,6 +174,14 @@ class Manager:
         self.rename_button.state(["!disabled" if profile and not self.busy else "disabled"])
         can_switch = not self.busy and profile and profile.get("profileState") == "disabled"
         self.switch_button.state(["!disabled" if can_switch else "disabled"])
+        if self.busy:
+            self.action_hint.set("正在操作卡片…")
+        elif not profile:
+            self.action_hint.set("请先选择一个套餐。")
+        elif profile.get("profileState") == "enabled":
+            self.action_hint.set("此套餐正在使用。")
+        else:
+            self.action_hint.set("")
 
     def display_name(self, profile):
         return self.backend.state.alias(self.eid, profile["iccid"]) or name_of(profile)
