@@ -84,16 +84,11 @@ class Manager:
         self.device_text = tk.StringVar(value="正在读取实体卡…")
         self.status = tk.StringVar(value="正在读取卡片…")
         self.action_hint = tk.StringVar(value="请先选择一个套餐。")
-        self.root.configure(bg=BG)
-        self.root.title("SIM Deck · eSIM 套餐")
-        if (BASE / "icons" / "manager.ico").exists():
-            self.root.iconbitmap(default=str(BASE / "icons" / "manager.ico"))
-        self.root.geometry("850x560")
-        self.root.minsize(650, 450)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.frame = ttk.Frame(root, padding=(25, 24, 25, 18))
         self.setup_style()
         self.layout()
-        self.root.after(50, self.poll)
+        self.frame.pack(fill="both", expand=True)
+        self.poll_job = self.frame.after(50, self.poll)
 
     def setup_style(self):
         style = ttk.Style(self.root)
@@ -111,8 +106,7 @@ class Manager:
         style.configure("Muted.TLabel", foreground=MUTED)
 
     def layout(self):
-        frame = ttk.Frame(self.root, padding=(25, 24, 25, 18))
-        frame.pack(fill="both", expand=True)
+        frame = self.frame
         heading = ttk.Frame(frame)
         heading.pack(fill="x")
         ttk.Label(heading, text="eSIM 套餐", font=(FONT, 24, "bold")).pack(side="left")
@@ -126,7 +120,7 @@ class Manager:
         self.manual_button.pack(side="left", padx=8)
         self.refresh_button = ttk.Button(actions, text="刷新卡片", command=self.refresh)
         self.refresh_button.pack(side="right")
-        self.menu = tk.Menu(self.root, tearoff=False, font=(FONT, 10))
+        self.menu = tk.Menu(frame, tearoff=False, font=(FONT, 10))
         self.menu.add_command(label="摄像头扫码", command=lambda: self.scan(CameraSelection))
         self.menu.add_command(label="屏幕框选二维码", command=lambda: self.scan(ScreenSelection))
 
@@ -291,7 +285,7 @@ class Manager:
                 callback, arguments = self.events.get_nowait()
                 callback(*arguments)
         except queue.Empty:
-            self.root.after(55, self.poll)
+            self.poll_job = self.frame.after(55, self.poll)
 
     def finished(self, complete, result, error):
         self.busy = False
@@ -428,5 +422,6 @@ class Manager:
         if self.busy:
             self.root.bell()
         else:
-            self.root.destroy()
+            self.frame.after_cancel(self.poll_job)
+            self.frame.destroy()
             self.on_close()

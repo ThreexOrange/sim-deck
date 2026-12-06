@@ -33,6 +33,7 @@ def configured_ports():
 class Deck:
     def __init__(self, root, engine, autoscan=True):
         self.root, self.engine = root, engine
+        self.autoscan = autoscan
         self.events = queue.Queue()
         self.manual_ports = configured_ports() if autoscan else ()
         self.cards = []
@@ -45,6 +46,7 @@ class Deck:
         self.root.configure(bg=BG)
         self.root.geometry("760x535")
         self.root.minsize(580, 370)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
         icon = BASE / "icons" / "manager.ico"
         if icon.exists():
             self.root.iconbitmap(default=str(icon))
@@ -53,6 +55,7 @@ class Deck:
         style.configure("Deck.TButton", font=(FONT, 10), foreground=TEXT, background=PANEL, padding=(13, 7))
         style.map("Deck.TButton", background=[("active", "#deeeeb")])
         outer = tk.Frame(root, bg=BG)
+        self.home = outer
         outer.pack(fill="both", expand=True, padx=25, pady=22)
         heading = tk.Frame(outer, bg=BG)
         heading.pack(fill="x", pady=(0, 17))
@@ -199,10 +202,10 @@ class Deck:
             return
         if self.details or not card.manageable:
             return
-        detail = tk.Toplevel(self.root)
-        self.details = detail
-        self.root.withdraw()
-        manager = Manager(detail, self.engine, card.endpoint, self.return_home)
+        self.home.pack_forget()
+        self.root.title("SIM Deck · eSIM 套餐")
+        manager = Manager(self.root, self.engine, card.endpoint, self.return_home)
+        self.details = manager
         if card.state:
             manager.refresh()
         else:
@@ -212,8 +215,16 @@ class Deck:
 
     def return_home(self):
         self.details = None
-        self.root.deiconify()
-        self.refresh()
+        self.root.title("SIM Deck")
+        self.home.pack(fill="both", expand=True, padx=25, pady=22)
+        if self.autoscan:
+            self.refresh()
+
+    def close(self):
+        if self.details:
+            self.details.close()
+        else:
+            self.root.destroy()
 
 
 def make_engine():
@@ -245,7 +256,7 @@ def main():
     enable_dpi_awareness()
     root = tk.Tk()
     if smoke:
-        root.withdraw()
+        root.attributes("-alpha", 0)
     deck = Deck(root, engine, autoscan=not smoke)
     if smoke:
         import cv2
@@ -268,29 +279,43 @@ def main():
         assert len(deck.cards) == 2 and len(deck.tiles) == 1
         for scaling in (96 / 72, 144 / 72):
             root.tk.call("tk", "scaling", scaling)
-            manager = deck.open_detail(esim)
-            detail = manager.root
-            detail.attributes("-alpha", 0)
-            for geometry in ("850x560", "650x450"):
-                detail.geometry(geometry)
-                detail.update()
+            for geometry in ("850x560+240+150", "650x450+80+60"):
+                root.geometry(geometry)
+                root.update()
+                bounds = root.geometry()
+                window_id = root.winfo_id()
+                deck.tiles[0].invoke()
+                manager = deck.details
+                root.update()
+                assert root.geometry() == bounds and root.winfo_id() == window_id and root.state() == "normal"
+                assert manager.frame.winfo_toplevel() is root
                 assert manager.table.winfo_height() > 75
                 for button in (manager.rename_button, manager.switch_button):
                     assert button.winfo_ismapped() and button.winfo_height() > 1
-                    assert detail.winfo_rootx() <= button.winfo_rootx()
-                    assert button.winfo_rootx() + button.winfo_width() <= detail.winfo_rootx() + detail.winfo_width()
+                    assert root.winfo_rootx() <= button.winfo_rootx()
+                    assert button.winfo_rootx() + button.winfo_width() <= root.winfo_rootx() + root.winfo_width()
                     assert button.winfo_rooty() + button.winfo_height() <= manager.table.winfo_rooty()
-            for selection, permit_rename, permit_switch in ((None, False, False), (profiles[0], True, False), (profiles[1], True, True)):
-                if selection:
-                    manager.table.selection_set(selection["iccid"])
-                manager.update_buttons()
-                assert manager.rename_button.instate(["!disabled"]) == permit_rename
-                assert manager.switch_button.instate(["!disabled"]) == permit_switch
-            detail.destroy()
-            deck.details = None
+                for selection, permit_rename, permit_switch in ((None, False, False), (profiles[0], True, False), (profiles[1], True, True)):
+                    if selection:
+                        manager.table.selection_set(selection["iccid"])
+                    manager.update_buttons()
+                    assert manager.rename_button.instate(["!disabled"]) == permit_rename
+                    assert manager.switch_button.instate(["!disabled"]) == permit_switch
+                manager.close()
+                root.update()
+                assert deck.home.winfo_ismapped() and root.geometry() == bounds
+        root.state("zoomed")
+        root.update()
+        bounds = root.geometry()
+        deck.tiles[0].invoke()
+        root.update()
+        assert root.state() == "zoomed" and root.geometry() == bounds
+        deck.close()
+        root.update()
+        assert deck.home.winfo_ismapped() and root.state() == "zoomed" and root.geometry() == bounds
         root.destroy()
         if sys.stdout:
-            print("Inventory, QR, and eUICC toolbar visibility/selection tests passed")
+            print("Inventory, QR, eUICC toolbar, and window geometry tests passed")
         return
     root.mainloop()
 
