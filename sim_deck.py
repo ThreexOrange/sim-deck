@@ -120,15 +120,14 @@ class Deck:
         tk.Label(tile, image=logo, bg=PANEL).grid(row=0, column=0, rowspan=3, padx=(0, 12), sticky="w")
         title = card.provider or ("eUICC" if card.manageable else "SIM 卡")
         tk.Label(tile, text=title, font=(FONT, 13, "bold"), bg=PANEL, fg=TEXT).grid(row=0, column=1, sticky="w")
-        phone = card.phone or "号码未提供"
+        phone = card.phone or (card.state if card.state.startswith("SIM ") else "号码未提供")
         tk.Label(tile, text=phone, font=(FONT, 10), bg=PANEL, fg=MUTED).grid(row=1, column=1, sticky="w")
-        suffix = f" · ICCID 尾号 {card.iccid[-6:]}" if card.iccid else ""
-        kind = "eUICC" if card.manageable else "SIM"
-        detail = f"{kind} · {TRANSPORT[card.endpoint.transport]}{suffix}"
-        if card.state:
-            detail += f" · {card.state}"
-        tk.Label(tile, text=detail, font=(FONT, 9), bg=PANEL, fg=MUTED).grid(row=2, column=1, sticky="w", pady=(2, 0))
         if card.manageable:
+            suffix = f" · EID 尾号 {card.eid[-6:]}"
+            detail = f"eUICC · {TRANSPORT[card.endpoint.transport]}{suffix}"
+            if card.state:
+                detail += f" · {card.state}"
+            tk.Label(tile, text=detail, font=(FONT, 9), bg=PANEL, fg=MUTED).grid(row=2, column=1, sticky="w", pady=(2, 0))
             label = f"{len(card.profiles)} 个套餐  ›" if not card.state else "读取套餐  ›"
             button = ttk.Button(tile, text=label, style="Deck.TButton", command=lambda: self.open_detail(card))
             button.grid(row=0, column=2, rowspan=3, padx=(9, 0), sticky="e")
