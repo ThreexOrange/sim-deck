@@ -220,6 +220,30 @@ class AtLink:
         raise CardError("下载引擎请求了未知的卡片操作。")
 
 
+def supports_cellular_switch(card):
+    try:
+        model_suffix = card.command("AT+CGMM", "RM500U", timeout=2)
+    except CardError:
+        return False
+    return model_suffix in ("-CNV", "-CN")
+
+
+def cellular_enabled(card):
+    # The module returns a row for each context. RNDIS on this module uses CID 1.
+    row = card.command("AT+QNETDEVCTL?", "+QNETDEVCTL: 1,")
+    match = re.fullmatch(r"([0-3]),\s*[01]", row)
+    if not match:
+        raise CardError("无法识别模块的蜂窝数据设置，请刷新。")
+    return match[1] in ("1", "3")
+
+
+def set_cellular(card, enabled):
+    operation = "3,1" if enabled else "2,0"
+    card.command(f"AT+QNETDEVCTL=1,{operation}", timeout=20)
+    if cellular_enabled(card) != enabled:
+        raise CardError("模块尚未确认蜂窝数据设置，请刷新后重试。")
+
+
 class Lpac:
     def __init__(self, engine, state):
         self.engine = Path(engine).resolve()
@@ -392,6 +416,35 @@ class Lpac:
                 pass
         return eid, after, added, receipt_delivered
 
+    def change_cellular(self, card, expected_eid, target, expected_active, expected_data):
+        eid, profiles = self.snapshot(card)
+        if eid != expected_eid or not supports_cellular_switch(card):
+            raise CardError("模块或实体卡已更换，请刷新后重试。")
+        active = [p["iccid"] for p in profiles if p.get("profileState") == "enabled"]
+        if active != ([expected_active] if expected_active else []) or cellular_enabled(card) != expected_data:
+            raise CardError("套餐或蜂窝数据状态已变化，请刷新后重新选择。")
+        if target not in {p["iccid"] for p in profiles}:
+            raise CardError("套餐已变化，请刷新。")
+        turn_on = not (expected_data and expected_active == target)
+        if expected_data:
+            set_cellular(card, False)
+        if turn_on:
+            if expected_active != target:
+                eid, profiles = self.switch(card, eid, target)
+            # The eUICC and the modem can finish switching at different times.
+            for attempt in range(20):
+                try:
+                    current = card.command("AT+QCCID", "+QCCID:", timeout=2)
+                    if current.strip('"').rstrip("Ff") == target.rstrip("Ff"):
+                        break
+                except CardError:
+                    pass
+                if attempt == 19:
+                    raise CardError("模块尚未识别目标套餐，蜂窝数据保持关闭。请刷新后重试。")
+                time.sleep(0.5)
+            set_cellular(card, True)
+        return (eid, profiles), turn_on
+
     def switch(self, card, expected_eid, iccid):
         eid, profiles = self.snapshot(card)
         if eid != expected_eid:
@@ -400,7 +453,16 @@ class Lpac:
         if not profile or profile.get("profileState") != "disabled":
             raise CardError("请选择一个卡内已停用的套餐。")
         self.run(card, "profile", "enable", iccid, "1")
-        eid_after, after = self.snapshot(card)
-        if eid_after != eid or {p["iccid"] for p in after if p.get("profileState") == "enabled"} != {iccid}:
-            raise CardError("卡片暂未确认切换结果，请刷新后查看。")
-        return eid, after
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                eid_after, after = self.snapshot(card)
+            except CardError:
+                time.sleep(0.5)
+                continue
+            if eid_after != eid:
+                raise CardError("实体卡已更换，请刷新。")
+            if {p["iccid"] for p in after if p.get("profileState") == "enabled"} == {iccid}:
+                return eid, after
+            time.sleep(0.5)
+        raise CardError("卡片暂未确认切换结果，请刷新后查看。")

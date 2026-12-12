@@ -14,7 +14,8 @@ from tkinter import messagebox, simpledialog, ttk
 
 from discovery import CardEntry, Endpoint, inventory
 from esim_backend import CardState, Lpac
-from manager import APP_DATA, BASE, BG, FONT, MUTED, PANEL, TEAL, TEXT, Manager, profile_icon
+from appearance import BG, FONT, MUTED, PANEL, TEXT, chip_icon, install_theme, px
+from manager import APP_DATA, BASE, Manager, profile_icon
 from scanner import enable_dpi_awareness
 
 
@@ -44,32 +45,38 @@ class Deck:
         self.manual_dialog = False
         self.root.title("SIM Deck")
         self.root.configure(bg=BG)
-        self.root.geometry("760x535")
+        self.root.geometry(f"{px(root, 724)}x{px(root, 535)}")
         self.root.minsize(580, 370)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         icon = BASE / "icons" / "manager.ico"
         if icon.exists():
             self.root.iconbitmap(default=str(icon))
-        style = ttk.Style(root)
-        style.theme_use("clam")
-        style.configure("Deck.TButton", font=(FONT, 10), foreground=TEXT, background=PANEL, padding=(13, 7))
-        style.map("Deck.TButton", background=[("active", "#deeeeb")])
+        install_theme(root)
         outer = tk.Frame(root, bg=BG)
         self.home = outer
         outer.pack(fill="both", expand=True, padx=25, pady=22)
         heading = tk.Frame(outer, bg=BG)
         heading.pack(fill="x", pady=(0, 17))
-        tk.Label(heading, text="SIM Deck", font=("Segoe UI", 26, "bold"), bg=BG, fg=TEXT).pack(anchor="w")
+        self.brand_icon = chip_icon(root, 54)
+        tk.Label(heading, image=self.brand_icon, bg=BG).pack(side="left", padx=(0, 14))
+        titles = tk.Frame(heading, bg=BG)
+        titles.pack(side="left")
+        tk.Label(titles, text="SIM Deck", font=("Segoe UI Variable Display", 25, "bold"), bg=BG, fg=TEXT).pack(anchor="w")
         self.summary = tk.StringVar(value="正在识别 SIM 卡…")
-        tk.Label(heading, textvariable=self.summary, font=(FONT, 10), bg=BG, fg=MUTED).pack(anchor="w", pady=(5, 0))
-
+        tk.Label(titles, textvariable=self.summary, font=(FONT, 10), bg=BG, fg=MUTED).pack(anchor="w")
+        tk.Label(outer, text="SIM 卡", font=(FONT, 11, "bold"), bg=BG, fg=TEXT).pack(anchor="w", pady=(7, 8))
         frame = tk.Frame(outer, bg=BG)
         frame.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(frame, bg=BG, highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.canvas.yview)
-        scroll.pack(side="right", fill="y")
-        self.canvas.configure(yscrollcommand=scroll.set)
+        def scrolled(first, last):
+            scroll.set(first, last)
+            if float(last)-float(first) < .999:
+                scroll.pack(side="right", fill="y")
+            else:
+                scroll.pack_forget()
+        self.canvas.configure(yscrollcommand=scrolled)
         self.items = tk.Frame(self.canvas, bg=BG)
         self.items_id = self.canvas.create_window((0, 0), window=self.items, anchor="nw")
         self.items.bind("<Configure>", lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
@@ -79,9 +86,9 @@ class Deck:
         footer = tk.Frame(outer, bg=BG)
         footer.pack(fill="x", pady=(13, 0))
         self.windows_button = ttk.Button(footer, text="Windows 蜂窝网络设置", style="Deck.TButton", command=self.open_windows)
-        self.refresh_button = ttk.Button(footer, text="刷新", style="Deck.TButton", command=self.refresh)
+        self.refresh_button = ttk.Button(footer, text="刷新", style="TButton", command=self.refresh)
         self.refresh_button.pack(side="right")
-        ttk.Button(footer, text="串口设置", style="Deck.TButton", command=self.configure_ports).pack(side="right", padx=8)
+        ttk.Button(footer, text="串口设置", style="TButton", command=self.configure_ports).pack(side="right", padx=8)
         if autoscan:
             root.after(80, self.refresh)
             root.after(100, self.poll)
@@ -114,11 +121,11 @@ class Deck:
             self.render_card(card)
 
     def render_card(self, card):
-        tile = tk.Frame(self.items, bg=PANEL, highlightthickness=1, highlightbackground="#d9e6e7", padx=16, pady=12)
+        tile = ttk.Frame(self.items, style="Card.TFrame", padding=(18, 16))
         tile.pack(fill="x", padx=(0, 7), pady=(0, 9))
         tile.columnconfigure(1, weight=1)
         logo = profile_icon(next((p for p in card.profiles if p.get("profileState") == "enabled"),
-                                 {"serviceProviderName": card.provider or "SIM"}), 43)
+                                 {"serviceProviderName": card.provider or "SIM"}), px(tile, 52))
         self.images.append(logo)
         tk.Label(tile, image=logo, bg=PANEL).grid(row=0, column=0, rowspan=3, padx=(0, 12), sticky="w")
         title = card.provider or ("eUICC" if card.manageable else "SIM 卡")
@@ -206,11 +213,11 @@ class Deck:
         self.root.title("SIM Deck · eSIM 套餐")
         manager = Manager(self.root, self.engine, card.endpoint, self.return_home)
         self.details = manager
-        if card.state:
+        if card.state or (self.autoscan and card.endpoint.transport == "at"):
             manager.refresh()
         else:
             manager.show_profiles((card.eid, card.profiles))
-            manager.status.set("请选择套餐或添加新的 eSIM。")
+            manager.status.set("")
         return manager
 
     def return_home(self):
@@ -277,7 +284,7 @@ def main():
                          eid="89000000000000000000000000000000", profiles=profiles)
         deck.render([regular, esim])
         assert len(deck.cards) == 2 and len(deck.tiles) == 1
-        for scaling in (96 / 72, 144 / 72):
+        for scaling in (96 / 72, 120 / 72, 144 / 72):
             root.tk.call("tk", "scaling", scaling)
             for geometry in ("850x560+240+150", "650x450+80+60"):
                 root.geometry(geometry)
@@ -289,18 +296,32 @@ def main():
                 root.update()
                 assert root.geometry() == bounds and root.winfo_id() == window_id and root.state() == "normal"
                 assert manager.frame.winfo_toplevel() is root
-                assert manager.table.winfo_height() > 75
+                assert manager.listing.winfo_height() > 55
                 for button in (manager.rename_button, manager.switch_button):
                     assert button.winfo_ismapped() and button.winfo_height() > 1
                     assert root.winfo_rootx() <= button.winfo_rootx()
                     assert button.winfo_rootx() + button.winfo_width() <= root.winfo_rootx() + root.winfo_width()
-                    assert button.winfo_rooty() + button.winfo_height() <= manager.table.winfo_rooty()
+                    assert button.winfo_rooty() >= manager.listing.winfo_rooty() + manager.listing.winfo_height()
                 for selection, permit_rename, permit_switch in ((None, False, False), (profiles[0], True, False), (profiles[1], True, True)):
                     if selection:
-                        manager.table.selection_set(selection["iccid"])
+                        manager.select(selection["iccid"])
                     manager.update_buttons()
                     assert manager.rename_button.instate(["!disabled"]) == permit_rename
                     assert manager.switch_button.instate(["!disabled"]) == permit_switch
+                manager.cellular = True
+                manager.data_enabled = True
+                manager.show_profiles((esim.eid, profiles))
+                root.update()
+                assert len(manager.sliders) == len(profiles)
+                for profile in profiles:
+                    widget = manager.sliders[profile["iccid"]]
+                    assert widget.winfo_ismapped() and widget.winfo_width() >= 40
+                    expected = manager.switch_images[int(profile["profileState"] == "enabled")]
+                    assert widget.cget("image") == str(expected)
+                clicked = []
+                manager.toggle_data = clicked.append
+                widget.invoke()
+                assert clicked == [profiles[-1]]
                 manager.close()
                 root.update()
                 assert deck.home.winfo_ismapped() and root.geometry() == bounds
