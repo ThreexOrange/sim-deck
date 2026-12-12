@@ -58,7 +58,7 @@ class ScreenSelection:
         canvas.pack(fill="both", expand=True)
         self.capture_image = ImageTk.PhotoImage(self.image)
         canvas.create_image(0, 0, image=self.capture_image, anchor="nw")
-        canvas.create_rectangle(10, 10, 330, 48, fill="#13202b", outline="#4daaa2")
+        canvas.create_rectangle(10, 10, 330, 48, fill="#13202b", outline="#538fdf")
         canvas.create_text(24, 29, anchor="w", text="拖动框选 eSIM 二维码   ·   Esc 取消", fill="white", font=("Microsoft YaHei UI", 11))
         canvas.bind("<ButtonPress-1>", self.start)
         canvas.bind("<B1-Motion>", self.drag)
@@ -78,7 +78,7 @@ class ScreenSelection:
 
     def start(self, event):
         self.origin = (event.x, event.y)
-        self.box = self.canvas.create_rectangle(event.x, event.y, event.x, event.y, outline="#00b7a7", width=3)
+        self.box = self.canvas.create_rectangle(event.x, event.y, event.x, event.y, outline="#2689ff", width=3)
 
     def drag(self, event):
         if self.box:
