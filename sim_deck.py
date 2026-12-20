@@ -12,7 +12,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from discovery import CardEntry, Endpoint, inventory
+from discovery import CardEntry, Endpoint, inventory, search_modem
 from esim_backend import CardState, Lpac
 from appearance import BG, FONT, MUTED, PANEL, TEXT, chip_icon, install_theme, px
 from manager import APP_DATA, BASE, Manager, profile_icon
@@ -59,12 +59,20 @@ class Deck:
         heading.pack(fill="x", pady=(0, 17))
         self.brand_icon = chip_icon(root, 54)
         tk.Label(heading, image=self.brand_icon, bg=BG).pack(side="left", padx=(0, 14))
+        self.search_button = ttk.Button(heading, text="搜索 5G 模块", style="Accent.TButton",
+                                        command=lambda: self.refresh(search=True))
+        self.search_button.pack(side="right")
         titles = tk.Frame(heading, bg=BG)
         titles.pack(side="left")
         tk.Label(titles, text="SIM Deck", font=("Segoe UI Variable Display", 25, "bold"), bg=BG, fg=TEXT).pack(anchor="w")
         self.summary = tk.StringVar(value="正在识别 SIM 卡…")
         tk.Label(titles, textvariable=self.summary, font=(FONT, 10), bg=BG, fg=MUTED).pack(anchor="w")
-        tk.Label(outer, text="SIM 卡", font=(FONT, 11, "bold"), bg=BG, fg=TEXT).pack(anchor="w", pady=(7, 8))
+        self.search_status = tk.StringVar()
+        self.search_label = tk.Label(outer, textvariable=self.search_status, font=(FONT, 10),
+                                     bg=BG, fg=MUTED, justify="left", anchor="w")
+        self.section = tk.Label(outer, text="SIM 卡", font=(FONT, 11, "bold"), bg=BG, fg=TEXT)
+        self.section.pack(anchor="w", pady=(7, 8))
+        outer.bind("<Configure>", lambda e: self.search_label.configure(wraplength=max(200, e.width-8)))
         frame = tk.Frame(outer, bg=BG)
         frame.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(frame, bg=BG, highlightthickness=0)
@@ -88,7 +96,8 @@ class Deck:
         self.windows_button = ttk.Button(footer, text="Windows 蜂窝网络设置", style="Deck.TButton", command=self.open_windows)
         self.refresh_button = ttk.Button(footer, text="刷新", style="TButton", command=self.refresh)
         self.refresh_button.pack(side="right")
-        ttk.Button(footer, text="串口设置", style="TButton", command=self.configure_ports).pack(side="right", padx=8)
+        self.ports_button = ttk.Button(footer, text="串口设置", style="TButton", command=self.configure_ports)
+        self.ports_button.pack(side="right", padx=8)
         if autoscan:
             root.after(80, self.refresh)
             root.after(100, self.poll)
@@ -148,32 +157,51 @@ class Deck:
             self.refresh(quiet=True)
         self.root.after(8000, self.auto_refresh)
 
-    def refresh(self, quiet=False):
+    def refresh(self, quiet=False, search=False):
         if self.scanning or self.details is not None:
             return
         self.scanning = True
-        if not quiet:
+        if search:
+            self.search_status.set("正在搜索 5G 模块…")
+            self.search_label.pack(before=self.section, fill="x", pady=(0, 6))
+        elif not quiet:
+            self.search_label.pack_forget()
             self.summary.set("正在识别 SIM 卡…")
-        self.refresh_button.state(["disabled"])
+        for button in (self.refresh_button, self.search_button, self.ports_button):
+            button.state(["disabled"])
         ports = self.manual_ports
 
         def read():
             try:
-                self.events.put((inventory(self.engine, ports), None))
-            except Exception as error:
-                self.events.put((None, error))
+                if search:
+                    cards, note = search_modem(self.engine, ports, lambda msg: self.events.put(("progress", msg)))
+                else:
+                    cards, note = inventory(self.engine, ports), None
+                self.events.put(("result", (cards, note)))
+            except Exception:
+                self.events.put(("result", (None, "搜索失败，请检查模块连接后重试。" if search else None)))
 
         threading.Thread(target=read, daemon=True).start()
 
     def poll(self):
         try:
-            cards, error = self.events.get_nowait()
+            kind, payload = self.events.get_nowait()
         except queue.Empty:
             pass
         else:
+            if kind == "progress":
+                self.search_status.set(payload)
+                self.root.after(100, self.poll)
+                return
+            cards, note = payload
             self.scanning = False
-            self.refresh_button.state(["!disabled"])
-            if error:
+            for button in (self.refresh_button, self.search_button, self.ports_button):
+                button.state(["!disabled"])
+            if note:
+                self.search_status.set(note)
+            elif cards != self.cards:
+                self.search_label.pack_forget()
+            if cards is None:
                 self.summary.set("扫描失败，请检查设备后刷新。")
             elif cards != self.cards or not self.items.winfo_children():
                 self.render(cards)
@@ -291,6 +319,8 @@ def main():
                 root.update()
                 bounds = root.geometry()
                 window_id = root.winfo_id()
+                assert deck.search_button.winfo_ismapped()
+                assert deck.search_button.winfo_width() >= deck.search_button.winfo_reqwidth()
                 deck.tiles[0].invoke()
                 manager = deck.details
                 root.update()

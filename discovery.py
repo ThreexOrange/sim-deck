@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 from serial.tools import list_ports
 
@@ -154,3 +156,57 @@ def inventory(engine, manual_ports=()):
         readings = [pool.submit(inspect, endpoint, engine) for endpoint in endpoints]
         entries = [reading.result() for reading in readings]
         return merge([entry for entry in entries if entry] + native.result())
+
+
+def scan_hardware():
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = (RESOURCE / "search_modem.ps1").read_text(encoding="utf-8")
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=160, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return 27
+    return result.returncode
+
+
+def search_modem(engine, manual_ports, progress):
+    # A working modem needs only a fresh read. Reader-only cards do not
+    # establish that Windows has enumerated the modem.
+    cards = inventory(engine, manual_ports)
+    if any(card.endpoint.transport == "at" for card in cards):
+        return cards, "已找到模块，卡片列表已更新。"
+    progress("正在检查 USB 设备，必要时会重启故障模块。请留意 Windows 授权提示。")
+    code = scan_hardware()
+    errors = {
+        21: "检测到多个移远模块，请在设备管理器中确认故障设备。",
+        22: "模块或 AT 串口已停用，请在设备管理器中启用。",
+        24: "无法确认模块对应的 USB 网卡，请检查连接后重试。",
+        25: "Windows 未能重启模块，请检查模块供电。",
+        27: "等待 Windows 扫描超时，请稍后刷新。",
+        28: "已取消管理员授权，可再次点击搜索。",
+        30: "网卡未能重新启用，请在设备管理器中启用该模块的 Remote NDIS 网卡。",
+    }
+    if code not in (0, 23, 29):
+        return cards, errors.get(code, f"硬件扫描失败（{code}），请检查 Windows 设备管理器。")
+    progress("正在等待模块启动并读取 SIM 卡…")
+    deadline = time.monotonic() + (6 if code == 23 else 24)
+    first_seen = {}
+    while True:
+        cards = inventory(engine, manual_ports)
+        modems = [card for card in cards if card.endpoint.transport == "at"]
+        now = time.monotonic()
+        first_seen = {card.endpoint: first_seen.get(card.endpoint, now) for card in modems}
+        # A faulty USB connection can disappear every five seconds during startup.
+        stable = [ep.address for ep, since in first_seen.items() if code != 29 or now - since >= 6]
+        if stable:
+            ports = "、".join(stable)
+            return cards, f"已找到模块（{ports}），卡片列表已更新。"
+        if now >= deadline:
+            if code == 29:
+                return cards, "尝试恢复后仍无法稳定读取 SIM 卡。请让模块完全断电后再连接。"
+            if serial_endpoints(manual_ports):
+                return cards, "发现串口，但未读到卡。请检查模块供电、SIM 卡或串口占用。"
+            return cards, "未检测到可用的模块串口。请检查 USB 连接和模块供电。"
+        time.sleep(1)
