@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
@@ -181,7 +182,8 @@ class Deck:
             except Exception:
                 self.events.put(("result", (None, "搜索失败，请检查模块连接后重试。" if search else None)))
 
-        threading.Thread(target=read, daemon=True).start()
+        # Let a manual recovery finish restoring the dial mode on window close.
+        threading.Thread(target=read, daemon=not search).start()
 
     def poll(self):
         try:
@@ -198,7 +200,7 @@ class Deck:
             for button in (self.refresh_button, self.search_button, self.ports_button):
                 button.state(["!disabled"])
             if note:
-                self.search_status.set(note)
+                self.search_status.set(f"{time.strftime('%H:%M:%S')}  {note}")
             elif cards != self.cards:
                 self.search_label.pack_forget()
             if cards is None:

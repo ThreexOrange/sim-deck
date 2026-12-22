@@ -78,3 +78,31 @@ class CellularTest(unittest.TestCase):
         with patch("manager.messagebox.askyesno", return_value=True):
             Manager.toggle_data(ui, ui.profiles[1])
             ui.start.assert_called_once()
+
+    def test_recovery_only_retries_same_disconnected_automatic_profile(self):
+        card = Mock(current="A")
+        card.command.side_effect = ["-CNV", "A", "3,0", None, None, "3,1"]
+        with patch("esim_backend.time.sleep"):
+            self.backend.recover_data(card, "eid", "A")
+        writes = [c.args[0] for c in card.command.call_args_list if "=" in c.args[0]]
+        self.assertEqual(writes, ["AT+QNETDEVCTL=1,0,0", "AT+QNETDEVCTL=1,3,1"])
+        self.backend.run.assert_not_called()
+
+    def test_recovery_never_modifies_changed_or_disabled_profile(self):
+        for row in ("2,0", "3,1", "1,0"):
+            card = Mock(current="A")
+            card.command.side_effect = ["-CNV", "A", row]
+            self.backend.recover_data(card, "eid", "A")
+            self.assertFalse(any("=" in c.args[0] for c in card.command.call_args_list))
+        with self.assertRaises(CardError):
+            self.backend.recover_data(self.card, "other", "A")
+        with self.assertRaises(CardError):
+            self.backend.recover_data(self.card, "eid", "B")
+        self.assertFalse(self.card.writes)
+
+    def test_recovery_restores_auto_dial_on_timeout(self):
+        card = Mock(current="A")
+        card.command.side_effect = ["-CNV", "A", "3,0", CardError("timeout"), None, "3,1"]
+        with self.assertRaises(CardError):
+            self.backend.recover_data(card, "eid", "A")
+        self.assertEqual(card.command.call_args_list[-2].args[0], "AT+QNETDEVCTL=1,3,1")

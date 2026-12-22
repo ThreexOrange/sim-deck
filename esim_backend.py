@@ -228,13 +228,18 @@ def supports_cellular_switch(card):
     return model_suffix in ("-CNV", "-CN")
 
 
-def cellular_enabled(card):
+def cellular_status(card):
     # The module returns a row for each context. RNDIS on this module uses CID 1.
     row = card.command("AT+QNETDEVCTL?", "+QNETDEVCTL: 1,")
-    match = re.fullmatch(r"([0-3]),\s*[01]", row)
+    match = re.fullmatch(r"([0-3]),\s*([01])", row)
     if not match:
         raise CardError("无法识别模块的蜂窝数据设置，请刷新。")
-    return match[1] in ("1", "3")
+    return int(match[1]), match[2] == "1"
+
+
+def cellular_enabled(card):
+    mode, _ = cellular_status(card)
+    return mode in (1, 3)
 
 
 def set_cellular(card, enabled):
@@ -415,6 +420,23 @@ class Lpac:
                 # lpac leaves the notification on the card when it receives no acknowledgement.
                 pass
         return eid, after, added, receipt_delivered
+
+    def recover_data(self, card, expected_eid, expected_active):
+        # Only retry an existing automatic dial that is still disconnected.
+        if not expected_eid or not expected_active or not supports_cellular_switch(card):
+            raise CardError("未确认当前套餐，未重新拨号。")
+        eid, profiles = self.snapshot(card)
+        active = [p["iccid"] for p in profiles if p.get("profileState") == "enabled"]
+        current = card.command("AT+QCCID", "+QCCID:", timeout=2).strip('"').rstrip("Ff")
+        if eid != expected_eid or active != [expected_active] or current != expected_active.rstrip("Ff"):
+            raise CardError("卡片或套餐已变化，未重新拨号。")
+        if cellular_status(card) != (3, False):
+            return
+        try:
+            card.command("AT+QNETDEVCTL=1,0,0", timeout=20)
+            time.sleep(3)
+        finally:
+            set_cellular(card, True)
 
     def change_cellular(self, card, expected_eid, target, expected_active, expected_data):
         eid, profiles = self.snapshot(card)

@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import time
 
 from serial.tools import list_ports
 
-from esim_backend import AtLink, CardError
+from esim_backend import AtLink, CardError, cellular_status, supports_cellular_switch
 import pcsc
 
 
@@ -171,22 +172,81 @@ def scan_hardware():
     return result.returncode
 
 
+def module_ports():
+    return {port.device for port in list_ports.comports()
+            if (port.vid, port.pid) == (0x2C7C, 0x0900) and not IGNORED_PORT.search(port.description or "")}
+
+
+def probe_cellular():
+    """Optional local check. Never use an unbound socket or a proxy."""
+    path = Path(os.environ["LOCALAPPDATA"]) / "SIM Deck" / "cellular-check.json"
+    if not path.is_file():
+        return None
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+        address = ipaddress.IPv4Address(str(config["source"]))
+        host = config["host"]
+        if (address.is_unspecified or address.is_loopback or address.is_multicast or
+                not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}", host)):
+            return False
+        curl = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
+        result = subprocess.run(
+            [str(curl), "-q", "--ipv4", "--noproxy", "*", "--interface", str(address),
+             "--max-time", "6", "--silent", "--head", "--output", "NUL",
+             "--write-out", "%{local_ip} %{http_code}", f"https://{host}/"],
+            capture_output=True, timeout=9, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        local, status = result.stdout.decode("ascii").split()
+        return result.returncode == 0 and local == str(address) and 100 <= int(status) < 600
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def check_data(engine, card, progress):
+    port = card.endpoint.address
+    try:
+        with card.endpoint.open() as link:
+            if not supports_cellular_switch(link):
+                return f"已找到模块（{port}），无法检测拨号状态。"
+            mode, connected = cellular_status(link)
+            if mode == 3 and not connected and card.manageable and card.iccid:
+                progress("自动拨号未连上，正在核对当前套餐并尝试重拨…")
+                engine.recover_data(link, card.eid, card.iccid)
+                for _ in range(8):
+                    mode, connected = cellular_status(link)
+                    if connected or mode != 3:
+                        break
+                    time.sleep(1)
+    except (OSError, CardError):
+        return f"已找到模块（{port}），无法确认当前套餐或拨号状态，请重新搜索。"
+    if mode not in (1, 3):
+        return f"已找到模块（{port}），蜂窝数据开关已关闭。"
+    if not connected:
+        return f"已找到模块（{port}），蜂窝数据已开启但未拨通，请检查信号和套餐。"
+    progress("模块已拨通，正在检测蜂窝网络…")
+    for attempt in range(3):
+        if attempt:
+            time.sleep(4)
+        reached = probe_cellular()
+        if reached is None:
+            return f"已找到模块（{port}），蜂窝拨号已连接，未检测外网。"
+        if reached:
+            return f"已找到模块（{port}），蜂窝网络可达检测站点。"
+    return f"已找到模块（{port}），已拨号但无法访问检测站点，请检查网关或网络规则。"
+
+
 def search_modem(engine, manual_ports, progress):
-    # A working modem needs only a fresh read. Reader-only cards do not
-    # establish that Windows has enumerated the modem.
     cards = inventory(engine, manual_ports)
-    if any(card.endpoint.transport == "at" for card in cards):
-        return cards, "已找到模块，卡片列表已更新。"
-    progress("正在检查 USB 设备，必要时会重启故障模块。请留意 Windows 授权提示。")
+    progress("正在检查模块和 USB 网卡。修复故障设备时可能需要 Windows 授权。")
     code = scan_hardware()
     errors = {
         21: "检测到多个移远模块，请在设备管理器中确认故障设备。",
         22: "模块或 AT 串口已停用，请在设备管理器中启用。",
-        24: "无法确认模块对应的 USB 网卡，请检查连接后重试。",
+        24: "模块串口或 USB 网卡未就绪，请检查连接和驱动后重试。",
         25: "Windows 未能重启模块，请检查模块供电。",
         27: "等待 Windows 扫描超时，请稍后刷新。",
         28: "已取消管理员授权，可再次点击搜索。",
-        30: "网卡未能重新启用，请在设备管理器中启用该模块的 Remote NDIS 网卡。",
+        30: "重新启用后模块仍未就绪，请检查设备管理器中的 Remote NDIS 网卡。",
     }
     if code not in (0, 23, 29):
         return cards, errors.get(code, f"硬件扫描失败（{code}），请检查 Windows 设备管理器。")
@@ -195,18 +255,20 @@ def search_modem(engine, manual_ports, progress):
     first_seen = {}
     while True:
         cards = inventory(engine, manual_ports)
-        modems = [card for card in cards if card.endpoint.transport == "at"]
+        ports = module_ports()
+        modems = [card for card in cards if card.endpoint.transport == "at" and card.endpoint.address in ports]
         now = time.monotonic()
         first_seen = {card.endpoint: first_seen.get(card.endpoint, now) for card in modems}
         # A faulty USB connection can disappear every five seconds during startup.
-        stable = [ep.address for ep, since in first_seen.items() if code != 29 or now - since >= 6]
+        stable = [m for m in modems if code != 29 or now - first_seen[m.endpoint] >= 6]
         if stable:
-            ports = "、".join(stable)
-            return cards, f"已找到模块（{ports}），卡片列表已更新。"
+            if code == 0 or len(stable) != 1:
+                return cards, f"已找到模块（{stable[0].endpoint.address}），请再次搜索以核对 USB 网卡。"
+            return cards, check_data(engine, stable[0], progress)
         if now >= deadline:
             if code == 29:
                 return cards, "尝试恢复后仍无法稳定读取 SIM 卡。请让模块完全断电后再连接。"
-            if serial_endpoints(manual_ports):
+            if module_ports():
                 return cards, "发现串口，但未读到卡。请检查模块供电、SIM 卡或串口占用。"
             return cards, "未检测到可用的模块串口。请检查 USB 连接和模块供电。"
         time.sleep(1)
