@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from discovery import CardEntry, Endpoint, check_data, probe_cellular, search_modem
+from discovery import CardEntry, Endpoint, check_data, module_drops, probe_cellular, search_modem
 
 
 class ModemSearchTest(unittest.TestCase):
@@ -12,6 +12,29 @@ class ModemSearchTest(unittest.TestCase):
     def setUp(self):
         self.ports = self.enterContext(patch("discovery.module_ports", return_value={"COM42"}))
         self.data = self.enterContext(patch("discovery.check_data", return_value="COM42"))
+        self.drops = self.enterContext(patch("discovery.module_drops", return_value=set()))
+
+    @patch("discovery.time.sleep")
+    @patch("discovery.scan_hardware", return_value=31)
+    @patch("discovery.inventory")
+    def test_repeated_new_disconnects_after_restart(self, inventory, scan, sleep):
+        inventory.return_value = []
+        self.drops.side_effect = [{"1", "2"}, {"1", "2"}, {"1", "2", "3"}, {"2", "3", "4"}]
+        progress = Mock()
+        _, message = search_modem(None, (), progress)
+        self.assertIn("断开 3 次", message)
+        self.assertIn("已请求重启", progress.call_args.args[0])
+        self.data.assert_not_called()
+
+    @patch("discovery.time.sleep")
+    @patch("discovery.time.monotonic", side_effect=[0, 1, 5, 8, 11])
+    @patch("discovery.scan_hardware", return_value=29)
+    @patch("discovery.inventory")
+    def test_same_com_after_new_removal_restarts_stability_timer(self, inventory, scan, clock, sleep):
+        inventory.return_value = [self.modem]
+        self.drops.side_effect = [set(), set(), set(), {"1"}, {"1"}, {"1"}]
+        search_modem(None, (), Mock())
+        self.assertEqual(inventory.call_count, 5)
 
     @patch("discovery.scan_hardware", return_value=23)
     @patch("discovery.inventory")
@@ -81,6 +104,21 @@ class ModemSearchTest(unittest.TestCase):
         self.assertEqual(cards, [self.modem])
         self.assertIn("COM42", message)
         self.assertEqual(inventory.call_count, 4)
+
+
+class DropTest(unittest.TestCase):
+    @patch("discovery.subprocess.run")
+    def test_only_counts_matching_usb_parent(self, run):
+        def event(record, device):
+            return (f"<Event><System><EventRecordID>{record}</EventRecordID></System>"
+                    f"<EventData><Data Name='DeviceInstanceId'>{device}</Data></EventData></Event>")
+        root = r"USB\VID_2C7C&amp;PID_0900"
+        events = [event(1, root + r"\TEST"), event(2, root + r"&amp;MI_04\TEST"),
+                  event(3, r"USB\OTHER\TEST"), event(4, root + r"\TEST")]
+        run.return_value.stdout = ("<Events xmlns='urn:test'>" + "".join(events) + "</Events>").encode("utf-16")
+        self.assertEqual(module_drops(), {"1", "4"})
+        run.return_value.stdout = b"broken"
+        self.assertFalse(module_drops())
 
 
 class ConnectionTest(unittest.TestCase):

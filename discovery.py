@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from xml.etree import ElementTree
 
 from serial.tools import list_ports
 
@@ -159,6 +160,34 @@ def inventory(engine, manual_ports=()):
         return merge([entry for entry in entries if entry] + native.result())
 
 
+def module_drops():
+    """Recent removals of the USB composite parent, independent of COM lifetime."""
+    query = "*[System[(EventID=1010) and TimeCreated[timediff(@SystemTime) <= 20000]]]"
+    try:
+        result = subprocess.run(
+            [str(Path(os.environ["SystemRoot"]) / "System32/wevtutil.exe"), "qe",
+             "Microsoft-Windows-Kernel-PnP/Device Management", "/q:" + query,
+             "/rd:true", "/c:100", "/f:xml", "/e:Events", "/uni:true"],
+            capture_output=True, timeout=3, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        events = ElementTree.fromstring(result.stdout.decode("utf-16"))
+        drops = {}
+        for event in events:
+            device = event.findtext("./{*}EventData/{*}Data[@Name='DeviceInstanceId']", "").upper()
+            record = event.findtext("./{*}System/{*}EventRecordID")
+            if record and device.startswith("USB\\VID_2C7C&PID_0900\\"):
+                drops.setdefault(device, set()).add(record)
+        return next(iter(drops.values())) if len(drops) == 1 else set()
+    except (OSError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
+        return set()
+
+
+def drop_message(drops):
+    if len(drops) >= 2:
+        return f"近 20 秒内 5G 模块从 USB 断开 {len(drops)} 次。请检查供电和数据线，必要时让模块完全断电再接入。"
+    return None
+
+
 def scan_hardware():
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = (RESOURCE / "search_modem.ps1").read_text(encoding="utf-8")
@@ -237,7 +266,11 @@ def check_data(engine, card, progress):
 
 def search_modem(engine, manual_ports, progress):
     cards = inventory(engine, manual_ports)
-    progress("正在检查模块和 USB 网卡。修复故障设备时可能需要 Windows 授权。")
+    initial = module_drops()
+    if len(initial) >= 2:
+        progress(f"近 20 秒内 USB 断开 {len(initial)} 次。正在检查模块，必要时请求授权重启该设备…")
+    else:
+        progress("正在检查模块和 USB 网卡。修复故障设备时可能需要 Windows 授权。")
     code = scan_hardware()
     errors = {
         21: "检测到多个移远模块，请在设备管理器中确认故障设备。",
@@ -247,27 +280,40 @@ def search_modem(engine, manual_ports, progress):
         27: "等待 Windows 扫描超时，请稍后刷新。",
         28: "已取消管理员授权，可再次点击搜索。",
         30: "重新启用后模块仍未就绪，请检查设备管理器中的 Remote NDIS 网卡。",
+        32: "Windows 提示设备需重启电脑后才能重新启动。请先检查模块供电和 USB 连接。",
     }
-    if code not in (0, 23, 29):
+    if code not in (0, 23, 29, 31):
         return cards, errors.get(code, f"硬件扫描失败（{code}），请检查 Windows 设备管理器。")
-    progress("正在等待模块启动并读取 SIM 卡…")
-    deadline = time.monotonic() + (6 if code == 23 else 24)
+    progress("已请求重启模块，正在检查 USB 连接是否稳定…" if code == 31 else "正在等待模块启动并读取 SIM 卡…")
+    baseline = module_drops()
+    seen = baseline.copy()
+    watch = code in (29, 31) or len(initial) >= 2 or len(baseline) >= 2
+    deadline = time.monotonic() + (6 if code == 23 and not watch else 24)
     first_seen = {}
     while True:
         cards = inventory(engine, manual_ports)
         ports = module_ports()
         modems = [card for card in cards if card.endpoint.transport == "at" and card.endpoint.address in ports]
         now = time.monotonic()
+        recent = module_drops()
+        if recent - seen:
+            first_seen.clear()
+            watch = True
+            if len(recent - baseline) >= 2 and not modems:
+                return cards, drop_message(recent)
+            seen |= recent
         first_seen = {card.endpoint: first_seen.get(card.endpoint, now) for card in modems}
         # A faulty USB connection can disappear every five seconds during startup.
-        stable = [m for m in modems if code != 29 or now - first_seen[m.endpoint] >= 6]
+        stable = [m for m in modems if not watch or now - first_seen[m.endpoint] >= 6]
         if stable:
             if code == 0 or len(stable) != 1:
                 return cards, f"已找到模块（{stable[0].endpoint.address}），请再次搜索以核对 USB 网卡。"
             return cards, check_data(engine, stable[0], progress)
         if now >= deadline:
-            if code == 29:
-                return cards, "尝试恢复后仍无法稳定读取 SIM 卡。请让模块完全断电后再连接。"
+            if warning := drop_message(recent):
+                return cards, warning
+            if watch:
+                return cards, "仍无法稳定读取 SIM 卡，请检查模块供电、串口占用和卡片状态。"
             if module_ports():
                 return cards, "发现串口，但未读到卡。请检查模块供电、SIM 卡或串口占用。"
             return cards, "未检测到可用的模块串口。请检查 USB 连接和模块供电。"

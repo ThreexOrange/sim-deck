@@ -10,7 +10,14 @@ if ($body.Contains('& $pnputil')) { throw 'Real device management cannot run in 
 
 $parentId = 'USB\VID_2C7C&PID_0900\TEST'
 function Start-Sleep {}
-function Get-WinEvent {}
+function Get-WinEvent {
+    if ($script:drops) {
+        if ($script:repeat) { $script:seq++ }
+        foreach ($n in $script:seq, 1) {
+            [pscustomobject]@{RecordId=$n; Properties=@([pscustomobject]@{Value=$parentId})}
+        }
+    }
+}
 function Get-PnpDeviceProperty { [pscustomobject]@{Data=$script:claimedParent} }
 function Get-PnpDevice {
     [pscustomobject]@{InstanceId=$parentId; Problem=0; Status='OK'}
@@ -42,7 +49,13 @@ Test-Search 22 20 '' $false
 Test-Search 22 29 '/enable-device'
 Test-Search 22 30 '/enable-device' -persistent $true
 Test-Search 22 24 -wrongParent $true
-Test-Search 10 29 '/restart-device'
+Test-Search 10 31 '/restart-device'
 Test-Search $null 29 '/scan-devices'
 Test-Search $null 24 '/scan-devices' -persistent $true
-'8 hardware scenarios passed'
+$script:seq=2
+$script:drops=$true
+Test-Search 0 29 '' $false
+$script:repeat=$true
+Test-Search 0 20 '' $false
+Test-Search 0 31 '/restart-device'
+'11 hardware scenarios passed'

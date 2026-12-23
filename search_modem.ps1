@@ -60,15 +60,28 @@ $search = {
         $netFailed = $net.Count -and [int]$net[0].Problem -eq 10
         $healthy = $net.Count -and $at.Count -and $net[0].Status -eq 'OK' -and
             $at[0].Status -eq 'OK' -and $modems[0].Status -eq 'OK'
-        if ($healthy) {
-            if ($enabled -or $restarted -or $rescanned -or @(Get-ModuleDrops $id).Count -ge 2) { return 29 }
+        $drops = @(Get-ModuleDrops $id)
+        $cycling = $drops.Count -ge 2
+        if ($healthy -and $cycling -and !$restarted -and !$enabled) {
+            # A device may already have recovered. Wait for a NEW removal of
+            # this parent before requesting a restart on an otherwise OK node.
+            Start-Sleep -Seconds 6
+            $latest = @(Get-ModuleDrops $id)
+            if (!$latest.Count -or $latest[0].RecordId -eq $drops[0].RecordId) { return 29 }
+            if (!$admin) { return 20 }
+            $current = @(Get-ModuleDevices | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900\*')
+            if ($current.Count -ne 1 -or $current[0].InstanceId -ne $id -or [int]$current[0].Problem -eq 22) { return 24 }
+        } elseif ($healthy) {
+            if ($restarted) { return 31 }
+            if ($enabled -or $rescanned) { return 29 }
             return 23
         }
         if (!$admin) { return 20 }
-        if (!$restarted -and ($failedStart -or $netFailed -or @(Get-ModuleDrops $id).Count -ge 2)) {
+        if (!$restarted -and ($failedStart -or $netFailed -or $cycling)) {
             # No persistent disable flag if the device vanishes during restart.
             $restartId = if ($netFailed -and !$failedStart) { $target } else { $id }
             & $pnputil /restart-device $restartId | Out-Null
+            if ($LASTEXITCODE -eq 3010) { return 32 }
             if ($LASTEXITCODE -ne 0) { return 25 }
             $restarted = $true
         } elseif (!$rescanned -and !$restarted) {
