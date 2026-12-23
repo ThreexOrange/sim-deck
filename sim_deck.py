@@ -9,10 +9,11 @@ import re
 import shutil
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from discovery import CardEntry, Endpoint, inventory, search_modem
+from discovery import CardEntry, Endpoint, drop_message, inventory, module_drops, module_ports, search_modem
 from esim_backend import CardState, Lpac
 from appearance import BG, FONT, MUTED, PANEL, TEXT, chip_icon, install_theme, px
 from manager import APP_DATA, BASE, Manager, profile_icon
@@ -68,6 +69,7 @@ class Deck:
         self.summary = tk.StringVar(value="正在识别 SIM 卡…")
         tk.Label(titles, textvariable=self.summary, font=(FONT, 10), bg=BG, fg=MUTED).pack(anchor="w")
         self.search_status = tk.StringVar()
+        self.drop_warning = False
         self.search_label = tk.Label(outer, textvariable=self.search_status, font=(FONT, 10),
                                      bg=BG, fg=MUTED, justify="left", anchor="w")
         self.section = tk.Label(outer, text="SIM 卡", font=(FONT, 11, "bold"), bg=BG, fg=TEXT)
@@ -176,12 +178,19 @@ class Deck:
                 if search:
                     cards, note = search_modem(self.engine, ports, lambda msg: self.events.put(("progress", msg)))
                 else:
-                    cards, note = inventory(self.engine, ports), None
+                    cards = inventory(self.engine, ports)
+                    note = None
+                    readable = {card.endpoint.address for card in cards if card.endpoint.transport == "at"}
+                    if not readable or not readable.intersection(module_ports()):
+                        note = drop_message(module_drops())
+                    self.events.put(("inventory", (cards, note)))
+                    return
                 self.events.put(("result", (cards, note)))
             except Exception:
                 self.events.put(("result", (None, "搜索失败，请检查模块连接后重试。" if search else None)))
 
-        threading.Thread(target=read, daemon=True).start()
+        # Let a manual recovery finish restoring the dial mode on window close.
+        threading.Thread(target=read, daemon=not search).start()
 
     def poll(self):
         try:
@@ -198,8 +207,12 @@ class Deck:
             for button in (self.refresh_button, self.search_button, self.ports_button):
                 button.state(["!disabled"])
             if note:
-                self.search_status.set(note)
-            elif cards != self.cards:
+                self.drop_warning = kind == "inventory"
+                if not self.search_label.winfo_manager():
+                    self.search_label.pack(before=self.section, fill="x", pady=(0, 6))
+                self.search_status.set(f"{time.strftime('%H:%M:%S')}  {note}")
+            elif self.drop_warning or cards != self.cards:
+                self.drop_warning = False
                 self.search_label.pack_forget()
             if cards is None:
                 self.summary.set("扫描失败，请检查设备后刷新。")

@@ -1,75 +1,99 @@
-# This helper is only invoked by the manual search button. Recheck the live
-# hardware after UAC and never accept a device path or port from the caller.
+# Manual search only. Re-discover the target after elevation. Never accept
+# device paths, port numbers or shell commands from the caller.
 $ErrorActionPreference = 'Stop'
 $search = {
     $ErrorActionPreference = 'Stop'
     $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
     $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
-    function Get-ModuleDrops([string]$instance, [int]$seconds) {
-        $filter = @{LogName='Microsoft-Windows-Kernel-PnP/Device Management'; Id=1010; StartTime=(Get-Date).AddSeconds(-$seconds)}
+    function Get-ModuleDevices {
+        Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900*'
+    }
+    function Get-ModuleDrops([string]$instance) {
+        $filter = @{LogName='Microsoft-Windows-Kernel-PnP/Device Management'; Id=1010; StartTime=(Get-Date).AddSeconds(-20)}
         Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue |
             Where-Object { $_.Properties[0].Value -eq $instance }
     }
 
-    $devices = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900*')
-    $modems = @($devices | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900\*')
-    if ($modems.Count -eq 0) {
-        if (!$admin) { return 20 }
-        & $pnputil /scan-devices | Out-Null
-        if ($LASTEXITCODE -ne 0) { return 26 }
-        return 0
-    }
-    if ($modems.Count -ne 1) { return 21 }
-    $id = $modems[0].InstanceId
-    $at = $devices | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900&MI_04\*'
-    if ([int]$modems[0].Problem -eq 22 -or [int]$at.Problem -eq 22) { return 22 }
-    $failedStart = [int]$modems[0].Problem -eq 10 -or [int]$at.Problem -eq 10
-    $unstable = @(Get-ModuleDrops $id 20).Count -ge 2
-    if (!$failedStart -and !$unstable -and $at) { return 23 }
-    if (!$admin) { return 20 }
-    if (!$failedStart -and !$unstable) {
-        & $pnputil /scan-devices /instanceid $id | Out-Null
-        if ($LASTEXITCODE -ne 0) { return 26 }
-        return 0
-    }
-    if ($failedStart) {
-        & $pnputil /restart-device $id | Out-Null
-        if ($LASTEXITCODE -ne 0) { return 25 }
-        Start-Sleep -Seconds 12
-        if (@(Get-ModuleDrops $id 11).Count -lt 2) { return 29 }
-    }
-
-    # A failing RNDIS interface can keep the whole composite device cycling.
-    # Only touch this modem's network function while the AT port is unusable.
-    $net = @(Get-PnpDevice -PresentOnly | Where-Object {
-        $_.InstanceId -like 'USB\VID_2C7C&PID_0900&MI_00\*' -and $_.Class -eq 'Net'
-    })
-    if ($net.Count -ne 1 -or [int]$net[0].Problem -eq 22) { return 24 }
-    $target = $net[0].InstanceId
-    if ((Get-PnpDeviceProperty -InstanceId $target -KeyName DEVPKEY_Device_Parent).Data -ne $id) { return 24 }
-    $path = "HKLM:\SYSTEM\CurrentControlSet\Enum\$target"
-    if ((Get-ItemProperty -LiteralPath $path).ConfigFlags -band 1) { return 22 }
-    try {
-        & $pnputil /disable-device $target | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            for ($step = 0; $step -lt 12; $step++) {
-                Start-Sleep -Seconds 3
-                if ($step -ge 2 -and @(Get-ModuleDrops $id 7).Count -eq 0) { break }
+    $rescanned = $false
+    $restarted = $false
+    $enabled = $false
+    $parent = $null
+    for ($step = 0; $step -lt 25; $step++) {
+        $devices = @(Get-ModuleDevices)
+        $modems = @($devices | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900\*')
+        if ($modems.Count -gt 1) { return 21 }
+        if (!$modems.Count) {
+            if (!$parent -and !$rescanned) {
+                if (!$admin) { return 20 }
+                & $pnputil /scan-devices | Out-Null
+                if ($LASTEXITCODE -ne 0) { return 26 }
+                $rescanned = $true
+            }
+            Start-Sleep -Milliseconds 600
+            continue
+        }
+        $id = $modems[0].InstanceId
+        if ($parent -and $parent -ne $id) { return 24 }
+        $parent = $id
+        $at = @($devices | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900&MI_04\*')
+        $net = @($devices | Where-Object {
+            $_.InstanceId -like 'USB\VID_2C7C&PID_0900&MI_00\*' -and $_.Class -eq 'Net'
+        })
+        if ($net.Count -gt 1 -or $at.Count -gt 1) { return 24 }
+        if ([int]$modems[0].Problem -eq 22 -or ($at.Count -and [int]$at[0].Problem -eq 22)) { return 22 }
+        if ($net.Count) {
+            $target = $net[0].InstanceId
+            if ((Get-PnpDeviceProperty -InstanceId $target -KeyName DEVPKEY_Device_Parent).Data -ne $id) { return 24 }
+            if ([int]$net[0].Problem -eq 22) {
+                if (!$admin) { return 20 }
+                # Re-read PnP status even when pnputil reports success.
+                if ($step -eq 0 -or !$enabled -or $step % 5 -eq 0) {
+                    & $pnputil /enable-device $target | Out-Null
+                    $enabled = $true
+                }
+                Start-Sleep -Milliseconds 600
+                continue
             }
         }
-    } finally {
-        # The interface may vanish mid-operation. Retry until Windows has
-        # cleared CONFIGFLAG_DISABLED, even if the first enable call failed.
-        for ($attempt = 0; $attempt -lt 30; $attempt++) {
-            & $pnputil /enable-device $target | Out-Null
-            $config = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
-            if ($config -and !(1 -band $config.ConfigFlags)) { break }
-            Start-Sleep -Milliseconds 300
+        $failedStart = [int]$modems[0].Problem -eq 10 -or ($at.Count -and [int]$at[0].Problem -eq 10)
+        $netFailed = $net.Count -and [int]$net[0].Problem -eq 10
+        $healthy = $net.Count -and $at.Count -and $net[0].Status -eq 'OK' -and
+            $at[0].Status -eq 'OK' -and $modems[0].Status -eq 'OK'
+        $drops = @(Get-ModuleDrops $id)
+        $cycling = $drops.Count -ge 2
+        if ($healthy -and $cycling -and !$restarted -and !$enabled) {
+            # A device may already have recovered. Wait for a NEW removal of
+            # this parent before requesting a restart on an otherwise OK node.
+            Start-Sleep -Seconds 6
+            $latest = @(Get-ModuleDrops $id)
+            if (!$latest.Count -or $latest[0].RecordId -eq $drops[0].RecordId) { return 29 }
+            if (!$admin) { return 20 }
+            $current = @(Get-ModuleDevices | Where-Object InstanceId -like 'USB\VID_2C7C&PID_0900\*')
+            if ($current.Count -ne 1 -or $current[0].InstanceId -ne $id -or [int]$current[0].Problem -eq 22) { return 24 }
+        } elseif ($healthy) {
+            if ($restarted) { return 31 }
+            if ($enabled -or $rescanned) { return 29 }
+            return 23
         }
+        if (!$admin) { return 20 }
+        if (!$restarted -and ($failedStart -or $netFailed -or $cycling)) {
+            # No persistent disable flag if the device vanishes during restart.
+            $restartId = if ($netFailed -and !$failedStart) { $target } else { $id }
+            & $pnputil /restart-device $restartId | Out-Null
+            if ($LASTEXITCODE -eq 3010) { return 32 }
+            if ($LASTEXITCODE -ne 0) { return 25 }
+            $restarted = $true
+        } elseif (!$rescanned -and !$restarted) {
+            & $pnputil /scan-devices /instanceid $id | Out-Null
+            if ($LASTEXITCODE -ne 0) { return 26 }
+            $rescanned = $true
+        }
+        Start-Sleep -Milliseconds 600
     }
-    if ($attempt -eq 30) { return 30 }
-    return 29
+    if ($enabled) { return 30 }
+    if (!$parent) { return 0 }
+    return 24
 }
 $result = & $search
 if ($result -ne 20) { exit $result }
