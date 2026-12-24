@@ -1,0 +1,70 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from discovery import CardEntry, Endpoint, Probe, RetryNote
+from sim_deck import Deck, QUIET_TICKS
+
+
+class QuietRefreshTest(unittest.TestCase):
+    port = Endpoint("at", "COM42", "USB AT Port")
+    card = CardEntry(port, iccid="A")
+
+    def skip(self, endpoints=None, cards=None, skipped=0):
+        endpoints = [self.port] if endpoints is None else endpoints
+        deck = SimpleNamespace(skipped=skipped, endpoints=[self.port])
+        return Deck.can_skip(deck, endpoints, [self.card] if cards is None else cards)
+
+    def test_only_unchanged_and_complete_modem_reads_are_skipped(self):
+        self.assertTrue(self.skip())
+        self.assertFalse(self.skip(skipped=QUIET_TICKS))
+        self.assertFalse(self.skip(cards=[]))
+        self.assertFalse(self.skip(cards=[CardEntry(self.port, state="SIM 尚未就绪")]))
+        self.assertFalse(self.skip(endpoints=[]))
+        self.assertFalse(self.skip(endpoints=[self.port, Endpoint("pcsc", "reader", "Reader")]))
+
+
+class StatusTest(unittest.TestCase):
+    def setUp(self):
+        self.deck = Mock(spec=Deck)
+        self.deck.root, self.deck.events = Mock(), Mock()
+        for name in ("refresh_button", "search_button", "ports_button", "search_label", "summary", "items"):
+            setattr(self.deck, name, Mock())
+        self.deck.cards = []
+        self.deck.recheck = self.deck.drop_warning = False
+        self.deck.scanning = self.deck.probing = True
+
+    def deliver(self, kind, payload):
+        self.deck.events.get_nowait.return_value = (kind, payload)
+        Deck.poll(self.deck)
+
+    def test_failure_is_rechecked_until_site_answers(self):
+        self.deliver("result", ([], RetryNote("暂时无法访问")))
+        self.assertTrue(self.deck.recheck)
+        self.deliver("probe", Probe(False, "连接超时"))
+        self.assertTrue(self.deck.recheck)
+        self.deck.show_status.reset_mock()
+        self.deliver("probe", Probe(True, "连接耗时 150 毫秒"))
+        self.assertFalse(self.deck.recheck)
+        self.assertIn("已恢复", self.deck.show_status.call_args.args[0])
+
+    def test_late_probe_does_not_replace_a_newer_result(self):
+        self.deliver("result", ([], "蜂窝数据开关已关闭。"))
+        self.deck.show_status.reset_mock()
+        self.deliver("probe", Probe(True))
+        self.deck.show_status.assert_not_called()
+
+    @patch("sim_deck.threading.Thread")
+    def test_recheck_never_overlaps_a_scan_or_another_probe(self, thread):
+        self.deck.recheck = True
+        for scanning, probing in ((True, False), (False, True)):
+            self.deck.scanning, self.deck.probing = scanning, probing
+            Deck.recheck_site(self.deck)
+        thread.assert_not_called()
+        self.deck.scanning = self.deck.probing = False
+        Deck.recheck_site(self.deck)
+        thread.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

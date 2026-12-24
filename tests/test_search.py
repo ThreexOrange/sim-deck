@@ -2,7 +2,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from discovery import CardEntry, Endpoint, check_data, module_drops, probe_cellular, search_modem
+from discovery import (CardEntry, Endpoint, Probe, RetryNote, check_data, modem_status, module_drops,
+                       probe_cellular, search_modem)
 
 
 class ModemSearchTest(unittest.TestCase):
@@ -126,6 +127,7 @@ class ConnectionTest(unittest.TestCase):
         self.modem = CardEntry(Endpoint("at", "COM42", "USB AT Port"), eid="eid", iccid="A")
         self.engine = Mock()
         self.enterContext(patch("discovery.time.sleep"))
+        self.enterContext(patch("discovery.signal_text", return_value="信号 4G -91 dBm"))
         self.enterContext(patch.object(Endpoint, "open"))
         self.enterContext(patch("discovery.supports_cellular_switch", return_value=True))
         self.status = self.enterContext(patch("discovery.cellular_status"))
@@ -141,22 +143,48 @@ class ConnectionTest(unittest.TestCase):
         self.probe.assert_not_called()
 
     def test_disconnected_retries_once_and_waits_for_dhcp(self):
-        self.status.side_effect = [(3, False), (3, False), (3, True)]
-        self.probe.side_effect = [False, True]
-        self.assertIn("可达", self.check())
+        self.status.side_effect = [(3, False)] * 11 + [(3, False), (3, True)]
+        self.probe.side_effect = [Probe(False)] * 5 + [Probe(True, "连接耗时 150 毫秒")]
+        message = self.check()
+        self.assertIn("可达", message)
+        self.assertIn("150 毫秒", message)
+        self.assertIn("-91 dBm", message)
         self.engine.recover_data.assert_called_once()
-        self.assertEqual(self.probe.call_count, 2)
+
+    def test_automatic_dial_in_progress_is_not_restarted(self):
+        self.status.side_effect = [(3, False), (3, False), (3, True)]
+        self.probe.return_value = Probe(True)
+        self.assertIn("可达", self.check())
+        self.engine.recover_data.assert_not_called()
+
+    def test_working_site_prevents_redial(self):
+        self.status.return_value = (3, False)
+        self.probe.return_value = Probe(True)
+        self.assertIn("可达", self.check())
+        self.engine.recover_data.assert_not_called()
+
+    def test_refresh_is_read_only(self):
+        for state in ((3, False), (3, True)):
+            self.status.return_value = state
+            self.probe.return_value = Probe(False, "连接超时")
+            with patch("discovery.module_ports", return_value={"COM42"}):
+                modem_status(self.engine, [self.modem], Mock())
+        self.engine.recover_data.assert_not_called()
+        self.probe.assert_called_once()
 
     def test_dial_failure_is_not_online(self):
         self.status.return_value = (3, False)
+        self.probe.return_value = None
         self.assertIn("未拨通", self.check())
         self.engine.recover_data.assert_called_once()
-        self.probe.assert_not_called()
 
     def test_failed_probe_never_resets_live_session(self):
         self.status.return_value = (3, True)
-        self.probe.return_value = False
-        self.assertIn("无法访问", self.check())
+        self.probe.return_value = Probe(False, "连接超时")
+        message = self.check()
+        self.assertIsInstance(message, RetryNote)
+        self.assertIn("无法访问", message)
+        self.assertIn("连接超时", message)
         self.engine.recover_data.assert_not_called()
 
     def test_unconfigured_probe_never_claims_internet(self):
@@ -170,12 +198,22 @@ class ProbeTest(unittest.TestCase):
     @patch.object(Path, "read_text", return_value='{"source":"192.0.2.10","host":"example.org"}')
     @patch("discovery.subprocess.run")
     def test_no_proxy_or_fallback_and_auth_error_is_reachable(self, run, read, exists):
-        run.return_value = Mock(returncode=0, stdout=b"192.0.2.10 401")
-        self.assertTrue(probe_cellular())
+        run.return_value = Mock(returncode=0, stdout=b"192.0.2.10 401 0.010 0.160")
+        self.assertEqual(probe_cellular(), (True, "连接耗时 150 毫秒"))
         args = run.call_args.args[0]
         self.assertEqual(args[args.index("--interface")+1], "192.0.2.10")
         self.assertEqual(args[args.index("--noproxy")+1], "*")
-        run.return_value.stdout = b"192.0.2.11 200"
-        self.assertFalse(probe_cellular())
-        run.return_value.stdout = b"192.0.2.10 000"
-        self.assertFalse(probe_cellular())
+        run.return_value.stdout = b"192.0.2.11 200 0 0"
+        self.assertFalse(probe_cellular().reached)
+        run.return_value.stdout = b"192.0.2.10 000 0 0"
+        self.assertFalse(probe_cellular().reached)
+
+    @patch.object(Path, "is_file", return_value=True)
+    @patch.object(Path, "read_text", return_value='{"source":"192.0.2.10","host":"example.org"}')
+    @patch("discovery.subprocess.run")
+    def test_failure_names_the_cause(self, run, read, exists):
+        for code, text in ((28, "超时"), (45, "源地址"), (6, "域名"), (99, "99")):
+            run.return_value = Mock(returncode=code, stdout=b"")
+            reached, detail = probe_cellular()
+            self.assertFalse(reached)
+            self.assertIn(text, detail)

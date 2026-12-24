@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -228,7 +229,7 @@ def supports_cellular_switch(card):
     return model_suffix in ("-CNV", "-CN")
 
 
-def cellular_status(card):
+def cellular_setting(card):
     # The module returns a row for each context. RNDIS on this module uses CID 1.
     row = card.command("AT+QNETDEVCTL?", "+QNETDEVCTL: 1,")
     match = re.fullmatch(r"([0-3]),\s*([01])", row)
@@ -237,8 +238,40 @@ def cellular_status(card):
     return int(match[1]), match[2] == "1"
 
 
+def cellular_status(card):
+    """Dial mode, and whether the module currently holds an address."""
+    mode, connected = cellular_setting(card)
+    if mode in (1, 3):
+        # The setting can disagree with the live session. An assigned address is
+        # direct evidence, so a working session is never redialed by mistake.
+        try:
+            reply = card.command("AT+QNETDEVSTATUS=1", "+QNETDEVSTATUS:", timeout=3)
+            address = ipaddress.IPv4Address(reply.split(",", 1)[0].strip(' "'))
+            connected = not address.is_unspecified
+        except (CardError, ValueError):
+            pass
+    return mode, connected
+
+
+def signal_text(card):
+    """Reference signal power from the standard AT+CESQ report, or an empty string."""
+    try:
+        values = [int(v) for v in card.command("AT+CESQ", "+CESQ:", timeout=2).split(",")]
+    except (CardError, ValueError):
+        return ""
+    levels = []
+    if len(values) >= 6 and 0 <= values[5] <= 97:
+        levels.append(("4G", values[5] - 141))
+    if len(values) >= 9 and 0 <= values[7] <= 126:
+        levels.append(("5G", values[7] - 157))
+    if not levels:
+        return ""
+    weak = "，偏弱" if max(level for _, level in levels) < -110 else ""
+    return "信号 " + " / ".join(f"{name} {level} dBm" for name, level in levels) + weak
+
+
 def cellular_enabled(card):
-    mode, _ = cellular_status(card)
+    mode, _ = cellular_setting(card)
     return mode in (1, 3)
 
 

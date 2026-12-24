@@ -9,11 +9,12 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from typing import NamedTuple
 from xml.etree import ElementTree
 
 from serial.tools import list_ports
 
-from esim_backend import AtLink, CardError, cellular_status, supports_cellular_switch
+from esim_backend import AtLink, CardError, cellular_status, signal_text, supports_cellular_switch
 import pcsc
 
 
@@ -150,9 +151,13 @@ def merge(entries):
     return cards
 
 
+def card_endpoints(manual_ports=()):
+    """List interfaces without opening any of them."""
+    return serial_endpoints(manual_ports) + [Endpoint("pcsc", name, name) for name in pcsc.readers()]
+
+
 def inventory(engine, manual_ports=()):
-    endpoints = serial_endpoints(manual_ports)
-    endpoints += [Endpoint("pcsc", name, name) for name in pcsc.readers()]
+    endpoints = card_endpoints(manual_ports)
     with ThreadPoolExecutor(max_workers=5) as pool:
         native = pool.submit(windows_cards)
         readings = [pool.submit(inspect, endpoint, engine) for endpoint in endpoints]
@@ -206,6 +211,27 @@ def module_ports():
             if (port.vid, port.pid) == (0x2C7C, 0x0900) and not IGNORED_PORT.search(port.description or "")}
 
 
+class Probe(NamedTuple):
+    reached: bool
+    detail: str = ""
+
+
+class RetryNote(str):
+    """A failed site check that can be repeated without touching the modem."""
+
+
+CURL_ERRORS = {
+    6: "域名解析失败",
+    7: "无法建立连接",
+    28: "连接超时",
+    35: "TLS 连接中断",
+    45: "本机没有配置的源地址，请检查蜂窝网关或虚拟网卡",
+    52: "连接中断",
+    56: "连接中断",
+    60: "证书校验失败",
+}
+
+
 def probe_cellular():
     """Optional local check. Never use an unbound socket or a proxy."""
     path = Path(os.environ["LOCALAPPDATA"]) / "SIM Deck" / "cellular-check.json"
@@ -217,51 +243,89 @@ def probe_cellular():
         host = config["host"]
         if (address.is_unspecified or address.is_loopback or address.is_multicast or
                 not re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}", host)):
-            return False
+            return Probe(False, "检测配置无效")
         curl = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
         result = subprocess.run(
             [str(curl), "-q", "--ipv4", "--noproxy", "*", "--interface", str(address),
              "--max-time", "6", "--silent", "--head", "--output", "NUL",
-             "--write-out", "%{local_ip} %{http_code}", f"https://{host}/"],
+             "--write-out", "%{local_ip} %{http_code} %{time_namelookup} %{time_connect}", f"https://{host}/"],
             capture_output=True, timeout=9, creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        local, status = result.stdout.decode("ascii").split()
-        return result.returncode == 0 and local == str(address) and 100 <= int(status) < 600
+        if result.returncode:
+            return Probe(False, CURL_ERRORS.get(result.returncode, f"curl 错误 {result.returncode}"))
+        local, status, lookup, connect = result.stdout.decode("ascii").split()
+        if local != str(address) or not 100 <= int(status) < 600:
+            return Probe(False, "未收到有效回应")
+        return Probe(True, f"连接耗时 {max(0, round((float(connect) - float(lookup)) * 1000))} 毫秒")
+    except subprocess.TimeoutExpired:
+        return Probe(False, CURL_ERRORS[28])
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-        return False
+        return Probe(False, "检测配置无效或无法运行 curl")
 
 
-def check_data(engine, card, progress):
+def wait_for_dial(link, seconds):
+    for attempt in range(seconds):
+        if attempt:
+            time.sleep(1)
+        mode, connected = cellular_status(link)
+        if connected or mode != 3:
+            break
+    return mode, connected
+
+
+def reachable(port, signal, detail):
+    return f"已找到模块（{port}），蜂窝网络可达检测站点（{detail}）。{signal}"
+
+
+def check_data(engine, card, progress, repair=True):
+    """Report the live connection. Only repair=True may redial."""
     port = card.endpoint.address
+    signal = ""
+    redialed = False
     try:
         with card.endpoint.open() as link:
             if not supports_cellular_switch(link):
-                return f"已找到模块（{port}），无法检测拨号状态。"
+                return f"已找到模块（{port}），无法检测拨号状态。" if repair else None
             mode, connected = cellular_status(link)
-            if mode == 3 and not connected and card.manageable and card.iccid:
-                progress("自动拨号未连上，正在核对当前套餐并尝试重拨…")
-                engine.recover_data(link, card.eid, card.iccid)
-                for _ in range(8):
-                    mode, connected = cellular_status(link)
-                    if connected or mode != 3:
-                        break
-                    time.sleep(1)
+            if repair and mode == 3 and not connected and card.manageable and card.iccid:
+                # The module may still be registering. A redial would restart that.
+                progress("自动拨号尚未连上，正在等待模块完成注册…")
+                mode, connected = wait_for_dial(link, 10)
+                if mode == 3 and not connected:
+                    probe = probe_cellular()
+                    if probe and probe.reached:
+                        return reachable(port, signal_text(link), probe.detail)
+                    progress("自动拨号未连上，正在核对当前套餐并尝试重拨…")
+                    engine.recover_data(link, card.eid, card.iccid)
+                    redialed = True
+                    mode, connected = wait_for_dial(link, 8)
+            signal = signal_text(link)
     except (OSError, CardError):
         return f"已找到模块（{port}），无法确认当前套餐或拨号状态，请重新搜索。"
     if mode not in (1, 3):
         return f"已找到模块（{port}），蜂窝数据开关已关闭。"
     if not connected:
-        return f"已找到模块（{port}），蜂窝数据已开启但未拨通，请检查信号和套餐。"
+        return f"已找到模块（{port}），蜂窝数据已开启但未拨通，请检查信号和套餐。{signal}"
     progress("模块已拨通，正在检测蜂窝网络…")
-    for attempt in range(3):
+    # A gateway behind the module may need extra time to renew its lease after a redial.
+    for attempt in range(6 if redialed else 3 if repair else 1):
         if attempt:
             time.sleep(4)
-        reached = probe_cellular()
-        if reached is None:
-            return f"已找到模块（{port}），蜂窝拨号已连接，未检测外网。"
-        if reached:
-            return f"已找到模块（{port}），蜂窝网络可达检测站点。"
-    return f"已找到模块（{port}），已拨号但无法访问检测站点，请检查网关或网络规则。"
+        probe = probe_cellular()
+        if probe is None:
+            return f"已找到模块（{port}），蜂窝拨号已连接，未检测外网。{signal}"
+        if probe.reached:
+            return reachable(port, signal, probe.detail)
+    return RetryNote(f"已找到模块（{port}），已拨号但暂时无法访问检测站点（{probe.detail}），正在自动复查。{signal}")
+
+
+def modem_status(engine, cards, progress):
+    """Describe the live connection for a manual refresh without changing it."""
+    ports = module_ports()
+    modems = [card for card in cards if card.endpoint.transport == "at" and card.endpoint.address in ports]
+    if len(modems) != 1:
+        return None if modems else drop_message(module_drops())
+    return check_data(engine, modems[0], progress, repair=False)
 
 
 def search_modem(engine, manual_ports, progress):
