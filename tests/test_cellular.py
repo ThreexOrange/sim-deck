@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from esim_backend import CardError, Lpac
+from esim_backend import CardError, Lpac, cellular_status, signal_text
 from manager import Manager
 from unittest.mock import patch
 
@@ -81,19 +81,20 @@ class CellularTest(unittest.TestCase):
 
     def test_recovery_only_retries_same_disconnected_automatic_profile(self):
         card = Mock(current="A")
-        card.command.side_effect = ["-CNV", "A", "3,0", None, None, "3,1"]
+        card.command.side_effect = ["-CNV", "A", "3,0", CardError("no address"), None, None, "3,1"]
         with patch("esim_backend.time.sleep"):
             self.backend.recover_data(card, "eid", "A")
-        writes = [c.args[0] for c in card.command.call_args_list if "=" in c.args[0]]
+        writes = [c.args[0] for c in card.command.call_args_list if "QNETDEVCTL=" in c.args[0]]
         self.assertEqual(writes, ["AT+QNETDEVCTL=1,0,0", "AT+QNETDEVCTL=1,3,1"])
         self.backend.run.assert_not_called()
 
     def test_recovery_never_modifies_changed_or_disabled_profile(self):
-        for row in ("2,0", "3,1", "1,0"):
+        for replies in (["2,0"], ["3,1", "192.0.2.5,255.255.255.0"], ["1,0", CardError("no address")],
+                        ["3,0", "192.0.2.5,255.255.255.0"]):
             card = Mock(current="A")
-            card.command.side_effect = ["-CNV", "A", row]
+            card.command.side_effect = ["-CNV", "A", *replies]
             self.backend.recover_data(card, "eid", "A")
-            self.assertFalse(any("=" in c.args[0] for c in card.command.call_args_list))
+            self.assertFalse(any("QNETDEVCTL=" in c.args[0] for c in card.command.call_args_list))
         with self.assertRaises(CardError):
             self.backend.recover_data(self.card, "other", "A")
         with self.assertRaises(CardError):
@@ -102,7 +103,31 @@ class CellularTest(unittest.TestCase):
 
     def test_recovery_restores_auto_dial_on_timeout(self):
         card = Mock(current="A")
-        card.command.side_effect = ["-CNV", "A", "3,0", CardError("timeout"), None, "3,1"]
+        card.command.side_effect = ["-CNV", "A", "3,0", CardError("no address"), CardError("timeout"), None, "3,1"]
         with self.assertRaises(CardError):
             self.backend.recover_data(card, "eid", "A")
         self.assertEqual(card.command.call_args_list[-2].args[0], "AT+QNETDEVCTL=1,3,1")
+
+
+class ModemReportTest(unittest.TestCase):
+    def test_assigned_address_overrides_disconnected_flag(self):
+        for replies, expected in (
+                (["3,0", "192.0.2.5,255.255.255.0,192.0.2.1"], (3, True)),
+                (["3,1", "0.0.0.0,0.0.0.0"], (3, False)),
+                (["3,0", CardError("no address")], (3, False)),
+                (["3,1", CardError("unsupported")], (3, True)),
+                (["2,0"], (2, False))):
+            card = Mock()
+            card.command.side_effect = replies
+            self.assertEqual(cellular_status(card), expected)
+
+    def test_signal_reports_known_levels_only(self):
+        for reply, expected in (
+                ("99,99,255,255,21,50,68,48,255", "信号 4G -91 dBm / 5G -109 dBm"),
+                ("99,99,255,255,21,20,255,255,255", "信号 4G -121 dBm，偏弱"),
+                ("99,99,255,255,255,255", ""), ("bad", "")):
+            card = Mock()
+            card.command.return_value = reply
+            self.assertEqual(signal_text(card), expected)
+        card.command.side_effect = CardError("unsupported")
+        self.assertEqual(signal_text(card), "")

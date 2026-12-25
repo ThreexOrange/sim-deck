@@ -13,7 +13,8 @@ import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from discovery import CardEntry, Endpoint, drop_message, inventory, module_drops, module_ports, search_modem
+from discovery import (CardEntry, Endpoint, RetryNote, card_endpoints, drop_message, inventory, module_drops,
+                       modem_status, module_ports, probe_cellular, search_modem)
 from esim_backend import CardState, Lpac
 from appearance import BG, FONT, MUTED, PANEL, TEXT, chip_icon, install_theme, px
 from manager import APP_DATA, BASE, Manager, profile_icon
@@ -21,6 +22,8 @@ from scanner import enable_dpi_awareness
 
 
 PORT_SETTINGS = APP_DATA / "ports.json"
+# Full reads open the modem port. While nothing changes, read once per five 8 s ticks.
+QUIET_TICKS = 4
 TRANSPORT = {"at": "调制解调器串口", "pcsc": "读卡器", "wwan": "Windows 蜂窝网络"}
 
 
@@ -42,6 +45,10 @@ class Deck:
         self.tiles = []
         self.images = []
         self.scanning = False
+        self.recheck = False
+        self.probing = False
+        self.endpoints = None
+        self.skipped = 0
         self.details = None
         self.manual_dialog = False
         self.root.title("SIM Deck")
@@ -156,13 +163,27 @@ class Deck:
 
     def auto_refresh(self):
         if not self.manual_dialog and self.details is None:
+            self.recheck_site()
             self.refresh(quiet=True)
         self.root.after(8000, self.auto_refresh)
+
+    def recheck_site(self):
+        """Clear a stale failure message once the site answers. Buttons stay usable."""
+        if not self.recheck or self.probing or self.scanning:
+            return
+        self.probing = True
+
+        def probe():
+            self.events.put(("probe", probe_cellular()))
+
+        threading.Thread(target=probe, daemon=True).start()
 
     def refresh(self, quiet=False, search=False):
         if self.scanning or self.details is not None:
             return
         self.scanning = True
+        if not quiet:
+            self.recheck = False
         if search:
             self.search_status.set("正在搜索 5G 模块…")
             self.search_label.pack(before=self.section, fill="x", pady=(0, 6))
@@ -172,12 +193,24 @@ class Deck:
         for button in (self.refresh_button, self.search_button, self.ports_button):
             button.state(["disabled"])
         ports = self.manual_ports
+        shown = self.cards
 
         def read():
             try:
+                progress = lambda msg: self.events.put(("progress", msg))
                 if search:
-                    cards, note = search_modem(self.engine, ports, lambda msg: self.events.put(("progress", msg)))
+                    cards, note = search_modem(self.engine, ports, progress)
+                elif not quiet:
+                    cards = inventory(self.engine, ports)
+                    self.events.put(("cards", cards))
+                    note = modem_status(self.engine, cards, progress)
                 else:
+                    endpoints = card_endpoints(ports)
+                    if self.can_skip(endpoints, shown):
+                        self.skipped += 1
+                        self.events.put(("idle", None))
+                        return
+                    self.endpoints, self.skipped = endpoints, 0
                     cards = inventory(self.engine, ports)
                     note = None
                     readable = {card.endpoint.address for card in cards if card.endpoint.transport == "at"}
@@ -192,26 +225,46 @@ class Deck:
         # Let a manual recovery finish restoring the dial mode on window close.
         threading.Thread(target=read, daemon=not search).start()
 
+    def can_skip(self, endpoints, cards):
+        """True while the same modem ports already show cards that were read completely."""
+        return (self.skipped < QUIET_TICKS and endpoints == self.endpoints
+                and all(endpoint.transport == "at" for endpoint in endpoints)
+                and {card.endpoint for card in cards if not card.state} >= set(endpoints) != set())
+
+    def show_status(self, text):
+        if not self.search_label.winfo_manager():
+            self.search_label.pack(before=self.section, fill="x", pady=(0, 6))
+        self.search_status.set(text)
+
     def poll(self):
         try:
             kind, payload = self.events.get_nowait()
         except queue.Empty:
             pass
         else:
-            if kind == "progress":
-                self.search_status.set(payload)
+            if kind in ("progress", "cards", "probe"):
+                if kind == "progress":
+                    self.show_status(payload)
+                elif kind == "cards":
+                    if payload != self.cards or not self.items.winfo_children():
+                        self.render(payload)
+                else:
+                    self.probing = False
+                    if self.recheck and payload and payload.reached:
+                        self.recheck = False
+                        self.show_status(f"{time.strftime('%H:%M:%S')}  蜂窝网络已恢复，可达检测站点（{payload.detail}）。")
                 self.root.after(100, self.poll)
                 return
-            cards, note = payload
+            cards, note = (self.cards, None) if kind == "idle" else payload
             self.scanning = False
+            if kind == "result":
+                self.recheck = isinstance(note, RetryNote)
             for button in (self.refresh_button, self.search_button, self.ports_button):
                 button.state(["!disabled"])
             if note:
                 self.drop_warning = kind == "inventory"
-                if not self.search_label.winfo_manager():
-                    self.search_label.pack(before=self.section, fill="x", pady=(0, 6))
-                self.search_status.set(f"{time.strftime('%H:%M:%S')}  {note}")
-            elif self.drop_warning or cards != self.cards:
+                self.show_status(f"{time.strftime('%H:%M:%S')}  {note}")
+            elif self.drop_warning or kind == "result" or cards != self.cards:
                 self.drop_warning = False
                 self.search_label.pack_forget()
             if cards is None:
