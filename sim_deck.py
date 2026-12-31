@@ -13,6 +13,8 @@ import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
+from background import (LoopGuard, Tray, background_enabled, restart_module, set_background,
+                        show_running_window)
 from discovery import (CardEntry, Endpoint, RetryNote, card_endpoints, drop_message, inventory, module_drops,
                        modem_status, module_ports, probe_cellular, search_modem)
 from esim_backend import CardState, Lpac
@@ -51,6 +53,12 @@ class Deck:
         self.skipped = 0
         self.details = None
         self.manual_dialog = False
+        self.tray = None
+        self.guard = LoopGuard()
+        self.restarting = False
+        self.background = tk.BooleanVar(root, value=autoscan and background_enabled())
+        self.keep_running = self.background.get()
+        self.closed = False
         self.root.title("SIM Deck")
         self.root.configure(bg=BG)
         self.root.geometry(f"{px(root, 724)}x{px(root, 535)}")
@@ -101,13 +109,25 @@ class Deck:
         self.root.bind("<MouseWheel>", self.scroll)
 
         footer = tk.Frame(outer, bg=BG)
-        footer.pack(fill="x", pady=(13, 0))
+        # Reserve the bottom rows first so a short window shrinks the card list instead.
+        footer.pack(side="bottom", before=frame, fill="x", pady=(13, 0))
         self.windows_button = ttk.Button(footer, text="Windows 蜂窝网络设置", style="Deck.TButton", command=self.open_windows)
         self.refresh_button = ttk.Button(footer, text="刷新", style="TButton", command=self.refresh)
         self.refresh_button.pack(side="right")
         self.ports_button = ttk.Button(footer, text="串口设置", style="TButton", command=self.configure_ports)
         self.ports_button.pack(side="right", padx=8)
+        self.restart_button = ttk.Button(footer, text="重启模块", style="TButton", command=self.ask_restart)
+        self.restart_button.pack(side="right")
+        self.buttons = (self.refresh_button, self.search_button, self.ports_button, self.restart_button)
+        self.background_check = ttk.Checkbutton(outer, text="开机自启动并在后台运行，自动处理模块反复掉线",
+                                                variable=self.background, command=self.change_background)
+        self.background_check.pack(side="bottom", before=frame, anchor="w", pady=(11, 0))
         if autoscan:
+            self.tray = Tray(icon, lambda action: self.events.put(("tray", action)), self.windows_shutdown,
+                             self.background.get())
+            if self.background.get():
+                # Follow the program when a new version is unpacked elsewhere.
+                self.save_background(True)
             root.after(80, self.refresh)
             root.after(100, self.poll)
             root.after(8000, self.auto_refresh)
@@ -161,7 +181,70 @@ class Deck:
             button.grid(row=0, column=2, rowspan=3, padx=(9, 0), sticky="e")
             self.tiles.append(button)
 
+    def save_background(self, enabled):
+        try:
+            set_background(enabled)
+        except OSError:
+            return False
+        return True
+
+    def change_background(self):
+        enabled = self.background.get()
+        if not self.save_background(enabled):
+            self.background.set(not enabled)
+            messagebox.showwarning("开机自启动", "Windows 未能保存自启动设置。", parent=self.root)
+        else:
+            self.keep_running = enabled
+            if self.tray:
+                self.tray.show(enabled)
+
+    def ask_restart(self):
+        if self.scanning or self.restarting or self.details is not None:
+            return
+        if messagebox.askyesno("重启模块", "让 5G 模块重新启动？\n5G 会断开，模块启动后再重新联网。USB 口不会断电。",
+                               default="no", parent=self.root):
+            self.restart("已让模块重新启动，联网恢复后会更新提示。")
+
+    def restart(self, done, timeout=10):
+        """Reboot off the UI thread. Never interrupt an open eSIM profile session."""
+        if self.restarting or self.details is not None:
+            return
+        self.restarting = True
+        self.recheck = False
+        self.show_status("正在让模块重新启动…")
+
+        def work():
+            try:
+                accepted = restart_module(timeout)
+            except Exception:
+                accepted = False
+            self.events.put(("restarted", (accepted, done)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def watch_drops(self):
+        """In background mode, look for a module that keeps leaving the USB bus."""
+        if self.background.get() and not self.restarting and self.details is None:
+            threading.Thread(target=lambda: self.events.put(("drops", module_drops())), daemon=True).start()
+
+    def windows_shutdown(self):
+        # Runs on the tray thread. Windows allows about five seconds here.
+        if self.keep_running and not self.restarting and not (self.details and self.details.busy):
+            restart_module(3)
+
+    def tray_action(self, action):
+        if action == "open":
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        elif action == "restart":
+            self.tray_action("open")
+            self.ask_restart()
+        elif action == "quit":
+            self.quit()
+
     def auto_refresh(self):
+        self.watch_drops()
         if not self.manual_dialog and self.details is None:
             self.recheck_site()
             self.refresh(quiet=True)
@@ -179,7 +262,7 @@ class Deck:
         threading.Thread(target=probe, daemon=True).start()
 
     def refresh(self, quiet=False, search=False):
-        if self.scanning or self.details is not None:
+        if self.scanning or self.restarting or self.details is not None:
             return
         self.scanning = True
         if not quiet:
@@ -190,7 +273,7 @@ class Deck:
         elif not quiet:
             self.search_label.pack_forget()
             self.summary.set("正在识别 SIM 卡…")
-        for button in (self.refresh_button, self.search_button, self.ports_button):
+        for button in self.buttons:
             button.state(["disabled"])
         ports = self.manual_ports
         shown = self.cards
@@ -231,6 +314,22 @@ class Deck:
                 and all(endpoint.transport == "at" for endpoint in endpoints)
                 and {card.endpoint for card in cards if not card.state} >= set(endpoints) != set())
 
+    def handle_drops(self, drops):
+        action = self.guard.check(drops, time.monotonic())
+        if action == "restart":
+            self.restart(f"模块反复掉线（20 秒内 {len(drops)} 次），已让它重新启动。", 30)
+        elif action == "give_up":
+            text = "模块重启后仍反复掉线，请拔下模块断电后重新插入。"
+            self.show_status(f"{time.strftime('%H:%M:%S')}  {text}")
+            self.notify(text)
+
+    def expect_recovery(self):
+        self.recheck = True
+
+    def notify(self, text):
+        if self.tray and self.background.get() and self.root.state() == "withdrawn":
+            self.tray.notify(text)
+
     def show_status(self, text):
         if not self.search_label.winfo_manager():
             self.search_label.pack(before=self.section, fill="x", pady=(0, 6))
@@ -242,9 +341,25 @@ class Deck:
         except queue.Empty:
             pass
         else:
-            if kind in ("progress", "cards", "probe"):
+            if kind in ("progress", "cards", "probe", "tray", "drops", "restarted"):
                 if kind == "progress":
                     self.show_status(payload)
+                elif kind == "tray":
+                    self.tray_action(payload)
+                    if payload == "quit" and self.closed:
+                        return
+                elif kind == "drops":
+                    self.handle_drops(payload)
+                elif kind == "restarted":
+                    accepted, text = payload
+                    self.restarting = False
+                    if accepted:
+                        # Skip the moments before the old connection goes down.
+                        self.root.after(20000, self.expect_recovery)
+                    else:
+                        text = "模块没有响应重启指令，请拔下模块断电后重新插入。"
+                    self.show_status(f"{time.strftime('%H:%M:%S')}  {text}")
+                    self.notify(text)
                 elif kind == "cards":
                     if payload != self.cards or not self.items.winfo_children():
                         self.render(payload)
@@ -259,7 +374,7 @@ class Deck:
             self.scanning = False
             if kind == "result":
                 self.recheck = isinstance(note, RetryNote)
-            for button in (self.refresh_button, self.search_button, self.ports_button):
+            for button in self.buttons:
                 button.state(["!disabled"])
             if note:
                 self.drop_warning = kind == "inventory"
@@ -324,8 +439,20 @@ class Deck:
     def close(self):
         if self.details:
             self.details.close()
+        elif self.tray and self.background.get():
+            self.root.withdraw()
         else:
-            self.root.destroy()
+            self.quit()
+
+    def quit(self):
+        if self.details and self.details.busy:
+            self.tray_action("open")
+            self.root.bell()
+            return
+        self.closed = True
+        if self.tray:
+            self.tray.close()
+        self.root.destroy()
 
 
 def make_engine():
@@ -352,12 +479,15 @@ def main():
         kernel.CreateMutexW.restype = ctypes.c_void_p
         kernel.CreateMutexW(None, False, "Local\\SIMDeckDesktop")
         if ctypes.get_last_error() == 183:
+            show_running_window()
             return
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SIMDeck.Desktop")
     enable_dpi_awareness()
     root = tk.Tk()
     if smoke:
         root.attributes("-alpha", 0)
+    if "--background" in sys.argv:
+        root.withdraw()
     deck = Deck(root, engine, autoscan=not smoke)
     if smoke:
         import cv2
@@ -387,6 +517,10 @@ def main():
                 window_id = root.winfo_id()
                 assert deck.search_button.winfo_ismapped()
                 assert deck.search_button.winfo_width() >= deck.search_button.winfo_reqwidth()
+                for widget in (deck.restart_button, deck.ports_button, deck.refresh_button, deck.background_check):
+                    assert widget.winfo_ismapped() and widget.winfo_width() >= widget.winfo_reqwidth()
+                    assert widget.winfo_rootx() >= root.winfo_rootx()
+                    assert widget.winfo_rooty() + widget.winfo_height() <= root.winfo_rooty() + root.winfo_height()
                 deck.tiles[0].invoke()
                 manager = deck.details
                 root.update()

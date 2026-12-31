@@ -211,6 +211,15 @@ def module_ports():
             if (port.vid, port.pid) == (0x2C7C, 0x0900) and not IGNORED_PORT.search(port.description or "")}
 
 
+def port_label(address):
+    """COM name with the physical USB position, such as COM5 at controller 1, port 2."""
+    for port in list_ports.comports():
+        match = re.match(r"(\d+)-([\d.]+)", port.location or "") if port.device == address else None
+        if match:
+            return f"{address}，USB 控制器 {match[1]} 的 {match[2]} 号口"
+    return address
+
+
 class Probe(NamedTuple):
     reached: bool
     detail: str = ""
@@ -279,7 +288,7 @@ def reachable(port, signal, detail):
 
 def check_data(engine, card, progress, repair=True):
     """Report the live connection. Only repair=True may redial."""
-    port = card.endpoint.address
+    port = port_label(card.endpoint.address)
     signal = ""
     redialed = False
     try:

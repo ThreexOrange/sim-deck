@@ -28,8 +28,9 @@ class StatusTest(unittest.TestCase):
     def setUp(self):
         self.deck = Mock(spec=Deck)
         self.deck.root, self.deck.events = Mock(), Mock()
-        for name in ("refresh_button", "search_button", "ports_button", "search_label", "summary", "items"):
+        for name in ("search_label", "summary", "items"):
             setattr(self.deck, name, Mock())
+        self.deck.buttons = ()
         self.deck.cards = []
         self.deck.recheck = self.deck.drop_warning = False
         self.deck.scanning = self.deck.probing = True
