@@ -526,6 +526,8 @@ class Manager:
 
         def done(result):
             snapshot, self.data_enabled = result
+            active = next((p["iccid"] for p in snapshot[1] if p.get("profileState") == "enabled"), "")
+            self.backend.state.remember_data(snapshot[0], active, self.data_enabled)
             self.show_profiles(snapshot, target)
             self.status.set("蜂窝数据已开启，由模块自动拨号。" if self.data_enabled else "蜂窝数据已关闭。")
 

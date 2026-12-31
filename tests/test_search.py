@@ -160,6 +160,8 @@ class ConnectionTest(unittest.TestCase):
         self.engine = Mock()
         self.enterContext(patch("discovery.time.sleep"))
         self.enterContext(patch("discovery.signal_text", return_value="信号 4G -91 dBm"))
+        self.registered = self.enterContext(patch("discovery.registered", return_value=True))
+        self.set_data = self.enterContext(patch("discovery.set_cellular"))
         self.enterContext(patch.object(Endpoint, "open"))
         self.enterContext(patch("discovery.supports_cellular_switch", return_value=True))
         self.status = self.enterContext(patch("discovery.cellular_status"))
@@ -188,6 +190,26 @@ class ConnectionTest(unittest.TestCase):
         self.probe.return_value = Probe(True)
         self.assertIn("可达", self.check())
         self.engine.recover_data.assert_not_called()
+
+    def test_slow_registration_is_never_interrupted(self):
+        self.status.side_effect = [(3, False)] * 45 + [(3, True)]
+        self.registered.side_effect = [False] * 40 + [True] * 10
+        self.probe.return_value = Probe(True)
+        self.assertIn("可达", self.check())
+        self.engine.recover_data.assert_not_called()
+
+    def test_no_network_does_not_redial(self):
+        self.status.return_value = (3, False)
+        self.registered.return_value = False
+        self.probe.return_value = None
+        self.assertIn("尚未注册", self.check())
+        self.engine.recover_data.assert_not_called()
+
+    def test_unfinished_redial_is_completed(self):
+        self.status.side_effect = [(0, False), (3, True)]
+        self.probe.return_value = Probe(True)
+        self.assertIn("可达", self.check())
+        self.set_data.assert_called_once()
 
     def test_working_site_prevents_redial(self):
         self.status.return_value = (3, False)

@@ -49,13 +49,11 @@ class RestartButtonTest(unittest.TestCase):
             Deck.restart(self.deck())
         thread.assert_called_once()
 
-    def test_result_is_reported(self):
-        for accepted, text in ((True, "正在重新启动"), (False, "拔下模块")):
-            deck = self.deck(restarting=True)
-            Deck.restarted(deck, accepted)
-            self.assertFalse(deck.restarting)
-            self.assertIn(text, deck.show_status.call_args.args[0])
-            self.assertEqual(deck.root.after.called, accepted)
+    def test_result_returns_to_the_normal_state(self):
+        deck = self.deck(restarting=True)
+        Deck.restarted(deck, "未能连上")
+        self.assertFalse(deck.restarting)
+        deck.opened.assert_called_once_with("未能连上")
 
 
 class StatusTest(unittest.TestCase):

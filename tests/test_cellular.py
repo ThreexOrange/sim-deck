@@ -108,6 +108,14 @@ class CellularTest(unittest.TestCase):
             self.backend.recover_data(card, "eid", "A")
         self.assertEqual(card.command.call_args_list[-2].args[0], "AT+QNETDEVCTL=1,3,1")
 
+    def test_recovery_repeats_a_failed_dial(self):
+        card = Mock(current="A")
+        card.command.side_effect = ["-CNV", "A", "3,0", CardError("no address"), None,
+                                    CardError("busy"), CardError("busy"), None, "3,1"]
+        with patch("esim_backend.time.sleep"):
+            self.backend.recover_data(card, "eid", "A")
+        self.assertEqual(card.command.call_args_list[-2].args[0], "AT+QNETDEVCTL=1,3,1")
+
 
 class ModemReportTest(unittest.TestCase):
     def test_assigned_address_overrides_disconnected_flag(self):
