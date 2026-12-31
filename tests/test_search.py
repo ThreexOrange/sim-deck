@@ -1,9 +1,12 @@
+import itertools
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+
+import serial
 
 from discovery import (CardEntry, Endpoint, Probe, RetryNote, check_data, modem_status, module_drops,
-                       probe_cellular, search_modem)
+                       probe_cellular, restart_module, search_modem)
 
 
 class ModemSearchTest(unittest.TestCase):
@@ -105,6 +108,35 @@ class ModemSearchTest(unittest.TestCase):
         self.assertEqual(cards, [self.modem])
         self.assertIn("COM42", message)
         self.assertEqual(inventory.call_count, 4)
+
+
+class RestartTest(unittest.TestCase):
+    def setUp(self):
+        self.ports = self.enterContext(patch("discovery.module_ports", return_value={"COM42"}))
+        self.serial = self.enterContext(patch("discovery.serial.Serial"))
+        self.enterContext(patch("discovery.time.sleep"))
+        self.enterContext(patch("discovery.time.monotonic", side_effect=itertools.count(0, 0.5)))
+        self.link = MagicMock()
+        self.link.__enter__.return_value = self.link
+        self.serial.return_value = self.link
+
+    def test_reboots_only_the_detected_module(self):
+        self.link.read.return_value = b"\r\nOK\r\n"
+        self.assertTrue(restart_module())
+        self.assertEqual(self.serial.call_args.args[0], "COM42")
+        self.link.write.assert_called_once_with(b"AT+CFUN=1,1\r")
+
+    def test_waits_for_a_port_that_comes_and_goes(self):
+        self.ports.side_effect = [set(), {"COM42"}, {"COM42"}]
+        self.link.read.return_value = b"\r\nOK\r\n"
+        self.serial.side_effect = [serial.SerialException("gone"), self.link]
+        self.assertTrue(restart_module())
+
+    def test_no_module_or_refusal_is_reported(self):
+        self.link.read.return_value = b"\r\nERROR\r\n"
+        self.assertFalse(restart_module(3))
+        self.ports.return_value = set()
+        self.assertFalse(restart_module(3))
 
 
 class DropTest(unittest.TestCase):

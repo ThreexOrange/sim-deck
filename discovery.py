@@ -12,6 +12,7 @@ import time
 from typing import NamedTuple
 from xml.etree import ElementTree
 
+import serial
 from serial.tools import list_ports
 
 from esim_backend import AtLink, CardError, cellular_status, signal_text, supports_cellular_switch
@@ -211,13 +212,26 @@ def module_ports():
             if (port.vid, port.pid) == (0x2C7C, 0x0900) and not IGNORED_PORT.search(port.description or "")}
 
 
-def port_label(address):
-    """COM name with the physical USB position, such as COM5 at controller 1, port 2."""
-    for port in list_ports.comports():
-        match = re.match(r"(\d+)-([\d.]+)", port.location or "") if port.device == address else None
-        if match:
-            return f"{address}，USB 控制器 {match[1]} 的 {match[2]} 号口"
-    return address
+def restart_module(timeout=30):
+    """Ask the module to reboot itself. This does not switch off USB power."""
+    deadline = time.monotonic() + timeout
+    while True:
+        # During a disconnect loop the port exists for only a few seconds at a time.
+        for port in sorted(module_ports()):
+            try:
+                with serial.Serial(port, 115200, timeout=0.1, write_timeout=1) as link:
+                    link.write(b"AT+CFUN=1,1\r")
+                    reply = b""
+                    until = time.monotonic() + 1.5
+                    while time.monotonic() < until and b"ERROR" not in reply:
+                        reply += link.read(256)
+                        if b"\r\nOK\r\n" in reply:
+                            return True
+            except (serial.SerialException, OSError):
+                pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
 
 
 class Probe(NamedTuple):
@@ -288,7 +302,7 @@ def reachable(port, signal, detail):
 
 def check_data(engine, card, progress, repair=True):
     """Report the live connection. Only repair=True may redial."""
-    port = port_label(card.endpoint.address)
+    port = card.endpoint.address
     signal = ""
     redialed = False
     try:

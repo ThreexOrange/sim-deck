@@ -24,6 +24,40 @@ class QuietRefreshTest(unittest.TestCase):
         self.assertFalse(self.skip(endpoints=[self.port, Endpoint("pcsc", "reader", "Reader")]))
 
 
+class RestartButtonTest(unittest.TestCase):
+    def deck(self, **state):
+        values = dict(scanning=False, restarting=False, details=None, root=Mock(), events=Mock(), buttons=())
+        deck = Mock(spec=Deck)
+        for name, value in {**values, **state}.items():
+            setattr(deck, name, value)
+        return deck
+
+    @patch("sim_deck.threading.Thread")
+    @patch("sim_deck.messagebox.askyesno", return_value=True)
+    def test_never_starts_during_other_modem_work(self, ask, thread):
+        for state in ({"scanning": True}, {"restarting": True}, {"details": object()}):
+            Deck.restart(self.deck(**state))
+        ask.assert_not_called()
+        thread.assert_not_called()
+
+    @patch("sim_deck.threading.Thread")
+    def test_requires_confirmation(self, thread):
+        with patch("sim_deck.messagebox.askyesno", return_value=False):
+            Deck.restart(self.deck())
+        thread.assert_not_called()
+        with patch("sim_deck.messagebox.askyesno", return_value=True):
+            Deck.restart(self.deck())
+        thread.assert_called_once()
+
+    def test_result_is_reported(self):
+        for accepted, text in ((True, "正在重新启动"), (False, "拔下模块")):
+            deck = self.deck(restarting=True)
+            Deck.restarted(deck, accepted)
+            self.assertFalse(deck.restarting)
+            self.assertIn(text, deck.show_status.call_args.args[0])
+            self.assertEqual(deck.root.after.called, accepted)
+
+
 class StatusTest(unittest.TestCase):
     def setUp(self):
         self.deck = Mock(spec=Deck)
