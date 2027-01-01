@@ -59,11 +59,14 @@ def install_theme(root):
                     borderwidth=0, bordercolor=BG, lightcolor=BG, darkcolor=BG)
     root.theme_images = []
 
-    def surface(color, radius, outline=None):
+    def surface(color, radius, outline=None, card=False):
+        # ttk tiles the centre of an image element on every paint. Keep large
+        # panels to a handful of blits instead of thousands of tiny alpha tiles.
+        width, height = (360, 200) if card else (144, 44)
         def paint(draw, w, h):
-            draw.rounded_rectangle((0, 0, w-1, h-1), radius=h*radius/(radius*2+8), fill=color,
-                                   outline=outline, width=max(1, round(h/(radius*2))))
-        image = artwork(root, radius*2+8, radius*2+8, paint)
+            draw.rounded_rectangle((0, 0, w-1, h-1), radius=h*radius/height, fill=color,
+                                   outline=outline, width=max(1, round(h/height)))
+        image = artwork(root, width, height, paint)
         root.theme_images.append(image)
         return image
 
@@ -77,13 +80,41 @@ def install_theme(root):
                              ("disabled", surface("#ebebef", 9)),
                              ("pressed", surface(pressed, 9)),
                              ("active", surface(hover, 9)),
-                             ("focus", surface(normal, 9, BLUE)), border=px(root, 10), padding=0, sticky="nsew")
+                             ("focus", surface(normal, 9, BLUE)), border=px(root, 10), width=px(root, 26), height=px(root, 26), padding=0, sticky="nsew")
         style.layout(key, [(element, {"sticky":"nsew", "children":[("Button.padding", {
             "sticky":"nsew", "children":[("Button.label", {"sticky":"nsew"})]})]})])
         style.configure(key, foreground=ink, background=BG, width=0, padding=(px(root, 15), px(root, 8)), anchor="center")
         style.map(key, background=[("disabled", BG), ("active", BG)], foreground=[("disabled", "#84848b")])
-    style.element_create("Deck.card", "image", surface(PANEL, 16, LINE),
-                         border=px(root, 17), sticky="nsew")
+    style.element_create("Deck.card", "image", surface(PANEL, 16, LINE, card=True),
+                         border=px(root, 17), width=px(root, 40), height=px(root, 40), sticky="nsew")
     style.layout("Card.TFrame", [("Deck.card", {"sticky":"nsew", "children":[
         ("Frame.padding", {"sticky":"nsew"})]})])
     style.configure("Card.TFrame", background=BG)
+
+
+def signal_icon(master, bars):
+    def paint(draw, w, h):
+        for i in range(4):
+            x = w * i / 4
+            top = h * (.68 - i * .22)
+            draw.rounded_rectangle((x, top, x + w * .18, h - 1), w * .05,
+                                   fill=TEXT if i < bars else "#d7d9df")
+    return artwork(master, 32, 21, paint)
+
+
+def setting_icon(master, kind, color):
+    def paint(draw, w, h):
+        draw.rounded_rectangle((0, 0, w-1, h-1), w*.24, fill=color)
+        line = max(2, round(w*.075))
+        if kind == "power":
+            draw.arc((w*.22,h*.22,w*.78,h*.79), -57, 237, fill="white", width=line)
+            draw.line((w*.5,h*.14,w*.5,h*.51), fill="white", width=line)
+        elif kind == "port":
+            draw.rounded_rectangle((w*.18,h*.29,w*.82,h*.71), w*.09, outline="white", width=line)
+            for x in (.36,.5,.64):
+                draw.ellipse((w*(x-.04),h*.46,w*(x+.04),h*.54),fill="white")
+        else:
+            for i in range(4):
+                x = w*(.2+i*.165)
+                draw.rounded_rectangle((x,h*(.61-i*.13),x+w*.105,h*.77), w*.035,fill="white")
+    return artwork(master, 30, 30, paint)

@@ -12,9 +12,11 @@ import time
 from typing import NamedTuple
 from xml.etree import ElementTree
 
+import serial
 from serial.tools import list_ports
 
-from esim_backend import AtLink, CardError, cellular_status, signal_text, supports_cellular_switch
+from esim_backend import (AtLink, CardError, cellular_status, registered, set_cellular, signal_text,
+                          supports_cellular_switch)
 import pcsc
 
 
@@ -211,6 +213,49 @@ def module_ports():
             if (port.vid, port.pid) == (0x2C7C, 0x0900) and not IGNORED_PORT.search(port.description or "")}
 
 
+def restart_module(timeout=30, verify=False):
+    """Ask the module to reboot itself. This does not switch off USB power."""
+    deadline = time.monotonic() + timeout
+    while True:
+        # During a disconnect loop the port exists for only a few seconds at a time.
+        ports = module_ports()
+        if len(ports) > 1:
+            return False
+        for port in ports:
+            try:
+                if verify:
+                    with AtLink(port) as candidate:
+                        if not supports_cellular_switch(candidate):
+                            continue
+                        try:
+                            candidate.command("AT+CFUN=1,1", timeout=2)
+                            return True
+                        except (CardError, OSError):
+                            # Loss of the port is also possible on a successful reboot.
+                            return False
+                with serial.Serial(port, 115200, timeout=0.1, write_timeout=1) as link:
+                    # After a write the port can disappear before OK. Never send a second reboot.
+                    try:
+                        link.write(b"AT+CFUN=1,1\r")
+                    except (serial.SerialException, OSError):
+                        return False
+                    reply = b""
+                    until = time.monotonic() + 1.5
+                    while time.monotonic() < until and b"ERROR" not in reply:
+                        try:
+                            reply += link.read(256)
+                        except (serial.SerialException, OSError):
+                            return False
+                        if b"\r\nOK\r\n" in reply:
+                            return True
+                    return False
+            except (CardError, serial.SerialException, OSError):
+                pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
 class Probe(NamedTuple):
     reached: bool
     detail: str = ""
@@ -273,6 +318,21 @@ def wait_for_dial(link, seconds):
     return mode, connected
 
 
+def wait_for_network(link, seconds=60, settle=10):
+    """Give a starting module time to register. Stop early if it registers but does not dial."""
+    ready = 0
+    for attempt in range(seconds):
+        if attempt:
+            time.sleep(1)
+        mode, connected = cellular_status(link)
+        if connected or mode != 3:
+            break
+        ready = ready + 1 if registered(link) else 0
+        if ready >= settle:
+            break
+    return mode, connected, ready > 0
+
+
 def reachable(port, signal, detail):
     return f"已找到模块（{port}），蜂窝网络可达检测站点（{detail}）。{signal}"
 
@@ -287,18 +347,26 @@ def check_data(engine, card, progress, repair=True):
             if not supports_cellular_switch(link):
                 return f"已找到模块（{port}），无法检测拨号状态。" if repair else None
             mode, connected = cellular_status(link)
+            if repair and mode == 0:
+                # Turning data off in SIM Deck uses mode 2. Mode 0 is an unfinished redial.
+                progress("上次拨号没有完成，正在重新打开蜂窝数据…")
+                set_cellular(link, True)
+                mode, connected = cellular_status(link)
             if repair and mode == 3 and not connected and card.manageable and card.iccid:
                 # The module may still be registering. A redial would restart that.
-                progress("自动拨号尚未连上，正在等待模块完成注册…")
-                mode, connected = wait_for_dial(link, 10)
+                progress("自动拨号尚未连上，正在等待模块注册网络，最多约一分钟…")
+                mode, connected, joined = wait_for_network(link)
                 if mode == 3 and not connected:
                     probe = probe_cellular()
                     if probe and probe.reached:
                         return reachable(port, signal_text(link), probe.detail)
+                    if not joined:
+                        return (f"已找到模块（{port}），尚未注册到运营商网络，请检查信号和套餐，或稍后再搜索。"
+                                f"{signal_text(link)}")
                     progress("自动拨号未连上，正在核对当前套餐并尝试重拨…")
                     engine.recover_data(link, card.eid, card.iccid)
                     redialed = True
-                    mode, connected = wait_for_dial(link, 8)
+                    mode, connected = wait_for_dial(link, 30)
             signal = signal_text(link)
     except (OSError, CardError):
         return f"已找到模块（{port}），无法确认当前套餐或拨号状态，请重新搜索。"

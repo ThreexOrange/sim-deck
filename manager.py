@@ -83,10 +83,13 @@ class Manager:
         self.root, self.backend = root, backend
         self.endpoint, self.on_close = endpoint, on_close
         self.events = queue.Queue()
+        self.at_lock = threading.Lock()
+        self.on_update = lambda: None
         self.eid = None
         self.profiles = []
         self.images = []
         self.busy = False
+        self.reading = False
         self.cellular = False
         self.data_enabled = None
         self.sliders = {}
@@ -172,6 +175,8 @@ class Manager:
         self.selected_id = None
 
     def select(self, iccid):
+        if iccid == self.selected_id:
+            return
         old, self.selected_id = self.selected_id, iccid
         for key in (old, iccid):
             if key in self.rows:
@@ -349,11 +354,13 @@ class Manager:
 
         def work():
             try:
-                result = task()
+                with self.at_lock:
+                    result = task()
                 self.events.put((self.finished, (complete, result, None)))
             except Exception as exc:
                 self.events.put((self.finished, (None, None, exc)))
 
+        self.on_update()
         threading.Thread(target=work, daemon=True).start()
 
     def poll(self):
@@ -366,7 +373,11 @@ class Manager:
 
     def finished(self, complete, result, error):
         self.busy = False
+        reading, self.reading = self.reading, False
         if error:
+            if reading:
+                self.eid, self.profiles, self.data_enabled = None, [], None
+                self.clear_rows()
             if not self.eid:
                 self.device_text.set("等待重新读取 eUICC")
             if isinstance(error, Cancelled):
@@ -383,14 +394,16 @@ class Manager:
         else:
             complete(result)
         self.update_buttons()
+        self.on_update()
 
     def refresh(self):
         if self.busy:
             return
-        self.eid = None
-        self.profiles = []
-        self.clear_rows()
-        self.device_text.set("正在读取 eUICC…")
+        # Keep the previous rows visible but disabled until the read completes.
+        self.reading = True
+        previous = (self.eid, self.profiles, self.cellular, self.data_enabled)
+        if not self.eid:
+            self.device_text.set("正在读取 eUICC…")
 
         def read():
             with self.endpoint.open() as card:
@@ -400,7 +413,8 @@ class Manager:
 
         def show(result):
             snapshot, self.cellular, self.data_enabled = result
-            self.show_profiles(snapshot)
+            if previous != (*snapshot, self.cellular, self.data_enabled):
+                self.show_profiles(snapshot, self.selected_id)
             self.status.set("")
 
         self.start("正在读取实体卡…", read, show)
@@ -480,6 +494,7 @@ class Manager:
             messagebox.showwarning("修改名称", str(exc), parent=self.root)
             return
         self.show_profiles((self.eid, self.profiles), profile["iccid"])
+        self.on_update()
         self.status.set("显示名称已保存。")
 
     def switch(self):
@@ -526,6 +541,8 @@ class Manager:
 
         def done(result):
             snapshot, self.data_enabled = result
+            active = next((p["iccid"] for p in snapshot[1] if p.get("profileState") == "enabled"), "")
+            self.backend.state.remember_data(snapshot[0], active, self.data_enabled)
             self.show_profiles(snapshot, target)
             self.status.set("蜂窝数据已开启，由模块自动拨号。" if self.data_enabled else "蜂窝数据已关闭。")
 

@@ -1,9 +1,12 @@
+import itertools
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+
+import serial
 
 from discovery import (CardEntry, Endpoint, Probe, RetryNote, check_data, modem_status, module_drops,
-                       probe_cellular, search_modem)
+                       probe_cellular, restart_module, search_modem)
 
 
 class ModemSearchTest(unittest.TestCase):
@@ -107,6 +110,43 @@ class ModemSearchTest(unittest.TestCase):
         self.assertEqual(inventory.call_count, 4)
 
 
+class RestartTest(unittest.TestCase):
+    def setUp(self):
+        self.ports = self.enterContext(patch("discovery.module_ports", return_value={"COM42"}))
+        self.serial = self.enterContext(patch("discovery.serial.Serial"))
+        self.enterContext(patch("discovery.time.sleep"))
+        self.enterContext(patch("discovery.time.monotonic", side_effect=itertools.count(0, 0.5)))
+        self.link = MagicMock()
+        self.link.__enter__.return_value = self.link
+        self.serial.return_value = self.link
+
+    def test_reboots_only_the_detected_module(self):
+        self.link.read.return_value = b"\r\nOK\r\n"
+        self.assertTrue(restart_module())
+        self.assertEqual(self.serial.call_args.args[0], "COM42")
+        self.link.write.assert_called_once_with(b"AT+CFUN=1,1\r")
+
+    def test_waits_for_a_port_that_comes_and_goes(self):
+        self.ports.side_effect = [set(), {"COM42"}, {"COM42"}]
+        self.link.read.return_value = b"\r\nOK\r\n"
+        self.serial.side_effect = [serial.SerialException("gone"), self.link]
+        self.assertTrue(restart_module())
+
+    def test_no_replay_on_lost_ack_or_multiple_devices(self):
+        self.link.read.side_effect = serial.SerialException("rebooting")
+        self.assertFalse(restart_module(3))
+        self.link.write.assert_called_once()
+        self.ports.return_value = {"COM1", "COM2"}
+        self.assertFalse(restart_module(3))
+        self.link.write.assert_called_once()
+
+    def test_no_module_or_refusal_is_reported(self):
+        self.link.read.return_value = b"\r\nERROR\r\n"
+        self.assertFalse(restart_module(3))
+        self.ports.return_value = set()
+        self.assertFalse(restart_module(3))
+
+
 class DropTest(unittest.TestCase):
     @patch("discovery.subprocess.run")
     def test_only_counts_matching_usb_parent(self, run):
@@ -128,6 +168,8 @@ class ConnectionTest(unittest.TestCase):
         self.engine = Mock()
         self.enterContext(patch("discovery.time.sleep"))
         self.enterContext(patch("discovery.signal_text", return_value="信号 4G -91 dBm"))
+        self.registered = self.enterContext(patch("discovery.registered", return_value=True))
+        self.set_data = self.enterContext(patch("discovery.set_cellular"))
         self.enterContext(patch.object(Endpoint, "open"))
         self.enterContext(patch("discovery.supports_cellular_switch", return_value=True))
         self.status = self.enterContext(patch("discovery.cellular_status"))
@@ -156,6 +198,26 @@ class ConnectionTest(unittest.TestCase):
         self.probe.return_value = Probe(True)
         self.assertIn("可达", self.check())
         self.engine.recover_data.assert_not_called()
+
+    def test_slow_registration_is_never_interrupted(self):
+        self.status.side_effect = [(3, False)] * 45 + [(3, True)]
+        self.registered.side_effect = [False] * 40 + [True] * 10
+        self.probe.return_value = Probe(True)
+        self.assertIn("可达", self.check())
+        self.engine.recover_data.assert_not_called()
+
+    def test_no_network_does_not_redial(self):
+        self.status.return_value = (3, False)
+        self.registered.return_value = False
+        self.probe.return_value = None
+        self.assertIn("尚未注册", self.check())
+        self.engine.recover_data.assert_not_called()
+
+    def test_unfinished_redial_is_completed(self):
+        self.status.side_effect = [(0, False), (3, True)]
+        self.probe.return_value = Probe(True)
+        self.assertIn("可达", self.check())
+        self.set_data.assert_called_once()
 
     def test_working_site_prevents_redial(self):
         self.status.return_value = (3, False)

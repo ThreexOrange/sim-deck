@@ -117,6 +117,24 @@ class CardState:
             self.data["names"].pop(key, None)
         self.save()
 
+    def card_key(self, eid, iccid):
+        return self.key("power", eid, iccid.rstrip("Ff"))
+
+    @property
+    def power(self):
+        return self.data.get("power", {})
+
+    def remember_data(self, eid, iccid, enabled, closed=False):
+        """Remember whether this card should have mobile data after the next start."""
+        self.data["power"] = {"card": self.card_key(eid, iccid) if iccid else "", "data": bool(enabled),
+                              "closed": closed}
+        self.save()
+
+    def mark_open(self):
+        if self.power.get("closed"):
+            self.data["power"] = {**self.power, "closed": False}
+            self.save()
+
     def alias(self, eid, iccid):
         return self.data["names"].get(self.key(eid, iccid))
 
@@ -253,21 +271,38 @@ def cellular_status(card):
     return mode, connected
 
 
-def signal_text(card):
-    """Reference signal power from the standard AT+CESQ report, or an empty string."""
+def registered(card):
+    """True once the module has joined a home or roaming network."""
+    for name in ("CEREG", "C5GREG"):
+        try:
+            fields = card.command(f"AT+{name}?", f"+{name}:", timeout=3).split(",")
+        except CardError:
+            continue
+        if len(fields) > 1 and fields[1].strip() in ("1", "5"):
+            return True
+    return False
+
+
+def signal_levels(card):
+    """Return only measured RSRP values. 255 indicates no measurement."""
     try:
         values = [int(v) for v in card.command("AT+CESQ", "+CESQ:", timeout=2).split(",")]
     except (CardError, ValueError):
-        return ""
+        return ()
     levels = []
     if len(values) >= 6 and 0 <= values[5] <= 97:
         levels.append(("4G", values[5] - 141))
     if len(values) >= 9 and 0 <= values[7] <= 126:
         levels.append(("5G", values[7] - 157))
+    return tuple(levels)
+
+
+def signal_text(card):
+    levels = signal_levels(card)
     if not levels:
         return ""
-    weak = "，偏弱" if max(level for _, level in levels) < -110 else ""
-    return "信号 " + " / ".join(f"{name} {level} dBm" for name, level in levels) + weak
+    weak = "，偏弱" if max(db for _, db in levels) < -110 else ""
+    return "信号 " + " / ".join(f"{kind} {db} dBm" for kind, db in levels) + weak
 
 
 def cellular_enabled(card):
@@ -280,6 +315,17 @@ def set_cellular(card, enabled):
     card.command(f"AT+QNETDEVCTL=1,{operation}", timeout=20)
     if cellular_enabled(card) != enabled:
         raise CardError("模块尚未确认蜂窝数据设置，请刷新后重试。")
+
+
+def module_enabled(card):
+    return card.command("AT+CFUN?", "+CFUN:", timeout=3).split(",", 1)[0].strip() == "1"
+
+
+def set_module(card, enabled):
+    """Full function, or radio and SIM off. Either way the USB ports remain available."""
+    card.command(f"AT+CFUN={int(enabled)}", timeout=15)
+    if module_enabled(card) != enabled:
+        raise CardError("模块尚未确认开关状态。")
 
 
 class Lpac:
@@ -469,7 +515,15 @@ class Lpac:
             card.command("AT+QNETDEVCTL=1,0,0", timeout=20)
             time.sleep(3)
         finally:
-            set_cellular(card, True)
+            # Stopping here would leave data off as if the user had disabled it.
+            for attempt in range(3):
+                try:
+                    set_cellular(card, True)
+                    break
+                except CardError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(1)
 
     def change_cellular(self, card, expected_eid, target, expected_active, expected_data):
         eid, profiles = self.snapshot(card)
@@ -480,6 +534,10 @@ class Lpac:
             raise CardError("套餐或蜂窝数据状态已变化，请刷新后重新选择。")
         if target not in {p["iccid"] for p in profiles}:
             raise CardError("套餐已变化，请刷新。")
+        if expected_active:
+            current = card.command("AT+QCCID", "+QCCID:", timeout=2).strip('"').rstrip("Ff")
+            if current != expected_active.rstrip("Ff"):
+                raise CardError("模块当前使用的套餐已改变，请刷新后重试。")
         turn_on = not (expected_data and expected_active == target)
         if expected_data:
             set_cellular(card, False)
