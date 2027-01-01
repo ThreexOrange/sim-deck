@@ -47,6 +47,7 @@ class Deck:
         self.radio, self.probe = Radio(), None
         self.switching = self.in_settings = self.ending = self.maintaining = False
         self.deferred = None
+        self.aliases = {}
         self.generation = 0
         self.next_probe = 0
         self.checked_at = ""
@@ -161,6 +162,7 @@ class Deck:
 
     def render(self, cards):
         self.cards = cards
+        self.aliases = self.names()
         for child in self.items.winfo_children():
             child.destroy()
         self.tiles.clear()
@@ -587,7 +589,7 @@ class Deck:
                         self.publish()
                     elif self.radio.connected and not self.switching and not self.maintaining and not self.restarting:
                         self.recheck_site()
-                self.root.after(100, self.poll)
+                self.root.after(40, self.poll)
                 return
             cards, note, radio = payload
             self.scanning = self.maintaining = False
@@ -612,7 +614,7 @@ class Deck:
         if self.deferred and not self.scanning:
             choice, self.deferred = self.deferred, None
             self.choose(choice)
-        self.root.after(100, self.poll)
+        self.root.after(40, self.poll)
 
     def configure_ports(self):
         self.manual_dialog = True
@@ -641,7 +643,7 @@ class Deck:
         if self.switching or self.manual_dialog or self.in_settings or self.ending:
             return
         if self.scanning or self.restarting:
-            self.root.after(200, lambda: self.open_detail(card) if card in self.cards else None)
+            self.root.after(50, lambda: self.open_detail(card) if card in self.cards else None)
             return
         if self.details or not card.manageable:
             return
@@ -651,7 +653,13 @@ class Deck:
         self.details = manager
         manager.at_lock = self.at_lock
         manager.on_update = self.detail_update
-        if card.state or (self.autoscan and card.endpoint.transport == "at"):
+        if self.autoscan and self.radio.selectable and card == self.radio.card:
+            # Already read by the home page. Mutations still verify live EID, ICCID and data mode.
+            manager.cellular = True
+            manager.data_enabled = self.radio.enabled
+            manager.show_profiles((card.eid, card.profiles))
+            manager.status.set("")
+        elif card.state or (self.autoscan and card.endpoint.transport == "at"):
             manager.refresh()
         else:
             manager.show_profiles((card.eid, card.profiles))
@@ -661,7 +669,8 @@ class Deck:
     def detail_update(self):
         manager = self.details
         radio = self.radio
-        if manager and radio.card and radio.card.endpoint == manager.endpoint and manager.eid == radio.card.eid:
+        if (manager and not manager.busy and radio.card and radio.card.endpoint == manager.endpoint
+                and manager.eid == radio.card.eid):
             profile = next((p for p in manager.profiles if p.get("profileState") == "enabled"), {})
             card = replace(radio.card, profiles=manager.profiles, iccid=profile.get("iccid", ""))
             self.cards = [card if c == radio.card else c for c in self.cards]
@@ -670,7 +679,9 @@ class Deck:
                                  connected=radio.connected and not changed)
             if changed:
                 self.invalidate_probe()
-            self.render(self.cards)
+            if changed or card != radio.card or self.aliases != self.names():
+                self.render(self.cards)
+                return
         self.publish()
 
     def return_home(self):
@@ -678,7 +689,7 @@ class Deck:
         self.root.title("SIM Deck")
         self.home.pack(fill="both", expand=True, padx=25, pady=22)
         if self.autoscan:
-            self.refresh()
+            self.refresh(quiet=True)
 
     def close(self):
         self.hide_settings()

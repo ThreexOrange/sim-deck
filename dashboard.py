@@ -21,6 +21,7 @@ class StatusPanel:
         box = ttk.Frame(parent, style="Card.TFrame", padding=(18, 13))
         box.pack(fill="x", pady=(0, 9))
         box.columnconfigure(1, weight=1)
+        self.last = None
         self.icons = [signal_icon(parent, count) for count in range(5)]
         self.bars = label(box, image=self.icons[0])
         self.bars.grid(row=0, column=0, rowspan=2, padx=(0, 14))
@@ -33,6 +34,10 @@ class StatusPanel:
         label(box, "连接延迟", 9, MUTED).grid(row=1, column=2, sticky="e")
 
     def update(self, radio, status, latency):
+        state_key = (radio.bars, radio.signal, status, latency)
+        if state_key == self.last:
+            return
+        self.last = state_key
         self.bars.configure(image=self.icons[radio.bars])
         self.signal.configure(text=radio.signal)
         self.state.configure(text=status, fg="#167545" if radio.connected and latency.endswith("ms") else MUTED)
@@ -101,7 +106,8 @@ class Settings:
     def telemetry(self, radio, latency, checked_at):
         levels = "   /   ".join(f"{kind}  {db} dBm" for kind, db in radio.levels)
         for label_widget, text in zip(self.values, (levels, latency, checked_at)):
-            label_widget.configure(text=text or "—")
+            if label_widget.cget("text") != (text or "—"):
+                label_widget.configure(text=text or "—")
 
     def search_module(self):
         self.deck.hide_settings()

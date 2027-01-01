@@ -59,11 +59,14 @@ def install_theme(root):
                     borderwidth=0, bordercolor=BG, lightcolor=BG, darkcolor=BG)
     root.theme_images = []
 
-    def surface(color, radius, outline=None):
+    def surface(color, radius, outline=None, card=False):
+        # ttk tiles the centre of an image element on every paint. Keep large
+        # panels to a handful of blits instead of thousands of tiny alpha tiles.
+        width, height = (360, 200) if card else (144, 44)
         def paint(draw, w, h):
-            draw.rounded_rectangle((0, 0, w-1, h-1), radius=h*radius/(radius*2+8), fill=color,
-                                   outline=outline, width=max(1, round(h/(radius*2))))
-        image = artwork(root, radius*2+8, radius*2+8, paint)
+            draw.rounded_rectangle((0, 0, w-1, h-1), radius=h*radius/height, fill=color,
+                                   outline=outline, width=max(1, round(h/height)))
+        image = artwork(root, width, height, paint)
         root.theme_images.append(image)
         return image
 
@@ -77,13 +80,13 @@ def install_theme(root):
                              ("disabled", surface("#ebebef", 9)),
                              ("pressed", surface(pressed, 9)),
                              ("active", surface(hover, 9)),
-                             ("focus", surface(normal, 9, BLUE)), border=px(root, 10), padding=0, sticky="nsew")
+                             ("focus", surface(normal, 9, BLUE)), border=px(root, 10), width=px(root, 26), height=px(root, 26), padding=0, sticky="nsew")
         style.layout(key, [(element, {"sticky":"nsew", "children":[("Button.padding", {
             "sticky":"nsew", "children":[("Button.label", {"sticky":"nsew"})]})]})])
         style.configure(key, foreground=ink, background=BG, width=0, padding=(px(root, 15), px(root, 8)), anchor="center")
         style.map(key, background=[("disabled", BG), ("active", BG)], foreground=[("disabled", "#84848b")])
-    style.element_create("Deck.card", "image", surface(PANEL, 16, LINE),
-                         border=px(root, 17), sticky="nsew")
+    style.element_create("Deck.card", "image", surface(PANEL, 16, LINE, card=True),
+                         border=px(root, 17), width=px(root, 40), height=px(root, 40), sticky="nsew")
     style.layout("Card.TFrame", [("Deck.card", {"sticky":"nsew", "children":[
         ("Frame.padding", {"sticky":"nsew"})]})])
     style.configure("Card.TFrame", background=BG)

@@ -89,6 +89,7 @@ class Manager:
         self.profiles = []
         self.images = []
         self.busy = False
+        self.reading = False
         self.cellular = False
         self.data_enabled = None
         self.sliders = {}
@@ -174,6 +175,8 @@ class Manager:
         self.selected_id = None
 
     def select(self, iccid):
+        if iccid == self.selected_id:
+            return
         old, self.selected_id = self.selected_id, iccid
         for key in (old, iccid):
             if key in self.rows:
@@ -370,7 +373,11 @@ class Manager:
 
     def finished(self, complete, result, error):
         self.busy = False
+        reading, self.reading = self.reading, False
         if error:
+            if reading:
+                self.eid, self.profiles, self.data_enabled = None, [], None
+                self.clear_rows()
             if not self.eid:
                 self.device_text.set("等待重新读取 eUICC")
             if isinstance(error, Cancelled):
@@ -392,10 +399,11 @@ class Manager:
     def refresh(self):
         if self.busy:
             return
-        self.eid = None
-        self.profiles = []
-        self.clear_rows()
-        self.device_text.set("正在读取 eUICC…")
+        # Keep the previous rows visible but disabled until the read completes.
+        self.reading = True
+        previous = (self.eid, self.profiles, self.cellular, self.data_enabled)
+        if not self.eid:
+            self.device_text.set("正在读取 eUICC…")
 
         def read():
             with self.endpoint.open() as card:
@@ -405,7 +413,8 @@ class Manager:
 
         def show(result):
             snapshot, self.cellular, self.data_enabled = result
-            self.show_profiles(snapshot)
+            if previous != (*snapshot, self.cellular, self.data_enabled):
+                self.show_profiles(snapshot, self.selected_id)
             self.status.set("")
 
         self.start("正在读取实体卡…", read, show)

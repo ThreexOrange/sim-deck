@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from cellular import Radio
 from discovery import CardEntry, Endpoint, Probe, RetryNote
 from sim_deck import Deck, QUIET_TICKS
+from manager import Manager
 
 
 class QuietRefreshTest(unittest.TestCase):
@@ -113,3 +114,43 @@ class StatusTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DetailRenderTest(unittest.TestCase):
+    def setUp(self):
+        self.card = CardEntry(Endpoint("at", "COM42", "AT"), eid="eid", iccid="A",
+                              profiles=[{"iccid": "A", "profileState": "enabled"}])
+
+    @patch("sim_deck.Manager")
+    def test_open_uses_matching_inventory_without_second_read(self, manager):
+        d = Mock(autoscan=True, scanning=False, restarting=False, manual_dialog=False,
+                 switching=False, in_settings=False, ending=False, details=None)
+        d.radio = Radio(self.card, True, True)
+        view = Deck.open_detail(d, self.card)
+        view.refresh.assert_not_called()
+        view.show_profiles.assert_called_once_with(("eid", self.card.profiles))
+        self.assertTrue(view.cellular and view.data_enabled)
+        d.details = None
+        d.radio = Radio()
+        Deck.open_detail(d, self.card)
+        view.refresh.assert_called_once()
+
+    def test_same_refresh_keeps_rows_and_selection(self):
+        m = Mock(busy=False, eid="eid", profiles=self.card.profiles, cellular=True,
+                 data_enabled=True, selected_id="A")
+        Manager.refresh(m)
+        finish = m.start.call_args.args[2]
+        finish((("eid", self.card.profiles), True, True))
+        m.clear_rows.assert_not_called()
+        m.show_profiles.assert_not_called()
+        finish((("eid", self.card.profiles), True, False))
+        m.show_profiles.assert_called_once_with(("eid", self.card.profiles), "A")
+
+    @patch("manager.messagebox.showwarning")
+    def test_failed_read_invalidates_old_rows(self, warning):
+        m = Mock(busy=True, reading=True, eid="eid", profiles=self.card.profiles,
+                 cellular=True, data_enabled=True)
+        Manager.finished(m, None, None, OSError())
+        self.assertIsNone(m.eid)
+        self.assertIsNone(m.data_enabled)
+        m.clear_rows.assert_called_once()
