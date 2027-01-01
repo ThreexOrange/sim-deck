@@ -132,6 +132,14 @@ class RestartTest(unittest.TestCase):
         self.serial.side_effect = [serial.SerialException("gone"), self.link]
         self.assertTrue(restart_module())
 
+    def test_no_replay_on_lost_ack_or_multiple_devices(self):
+        self.link.read.side_effect = serial.SerialException("rebooting")
+        self.assertFalse(restart_module(3))
+        self.link.write.assert_called_once()
+        self.ports.return_value = {"COM1", "COM2"}
+        self.assertFalse(restart_module(3))
+        self.link.write.assert_called_once()
+
     def test_no_module_or_refusal_is_reported(self):
         self.link.read.return_value = b"\r\nERROR\r\n"
         self.assertFalse(restart_module(3))

@@ -25,14 +25,19 @@ def close_module(state, card, timeout=15):
                 if not supports_cellular_switch(link):
                     return False
                 if wanted is None:
-                    wanted = cellular_enabled(link)
+                    enabled = cellular_enabled(link)
                     # Save first, so an interrupted shutdown is still restored.
-                    state.remember_data(card.eid if card else "", card.iccid if card else "", wanted, closed=True)
-                if wanted:
+                    eid, iccid = (card.eid, card.iccid) if card and card.endpoint.address == port else ("", "")
                     try:
-                        set_cellular(link, False)
+                        live = link.command("AT+QCCID", "+QCCID:", timeout=2).strip('"')
+                        if live.rstrip("Ff") != iccid.rstrip("Ff"):
+                            eid, iccid = "", live
                     except CardError:
                         pass
+                    state.remember_data(eid, iccid, enabled, closed=True)
+                    wanted = enabled
+                if cellular_enabled(link):
+                    set_cellular(link, False)
                 set_module(link, False)
                 return True
         except (CardError, OSError):
@@ -59,15 +64,23 @@ def same_card(engine, link, expected):
         eid = engine.read_eid(link)
     except (CardError, OSError):
         eid = ""
-    return engine.state.card_key(eid, iccid) == expected
+    return expected in (engine.state.card_key(eid, iccid), engine.state.card_key("", iccid))
 
 
-def open_module(engine, progress, restore=True, timeout=120):
+def open_module(engine, progress, restore=True, timeout=120, boot=False, allow_recovery=True):
     """Find the module, switch it on, then bring mobile data up. Returns a warning or None."""
-    record = engine.state.power if restore else {}
+    record = engine.state.power if restore and engine.state.power.get("closed") else {}
     started = time.monotonic()
     deadline = started + timeout
-    restarted = False
+    restarted = not allow_recovery
+    warning = None
+    if boot:
+        progress("正在等待模块通电并重启…")
+        restarted = True
+        if not restart_module(min(45, timeout), verify=True):
+            warning = "未收到模块的重启确认，已检查当前连接。"
+        # The USB interface may briefly still answer on the old COM port.
+        time.sleep(8)
     progress("正在搜索 5G 模块…")
     while True:
         try:
@@ -75,7 +88,7 @@ def open_module(engine, progress, restore=True, timeout=120):
                 with AtLink(port) as link:
                     if not supports_cellular_switch(link):
                         return None
-                    return prepare(engine, link, record, progress)
+                    return prepare(engine, link, record, progress) or warning
         except (CardError, OSError):
             pass
         if not restarted and time.monotonic() - started >= 15 and len(module_drops()) >= 3:
@@ -97,8 +110,12 @@ def prepare(engine, link, record, progress):
     if record.get("data") or mode in (1, 3):
         progress("模块已开启，正在等待 SIM 卡…")
         wait_for_sim(link)
+    if record.get("closed") and not record.get("data") and mode in (1, 3):
+        if record.get("card") and same_card(engine, link, record["card"]):
+            set_cellular(link, False)
+            mode = 2
     if record.get("data") and not connected:
-        if record.get("card") and not same_card(engine, link, record["card"]):
+        if not record.get("card") or not same_card(engine, link, record["card"]):
             engine.state.mark_open()
             return "SIM 卡或套餐与关机前不同，蜂窝数据保持原状，请在套餐页确认。"
         if mode != 3:

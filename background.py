@@ -21,6 +21,23 @@ def launch_command():
     return f'"{python}" "{Path(__file__).resolve().with_name("sim_deck.py")}" --background'
 
 
+def claim_boot(folder):
+    """Do not reboot the modem on a second sign-in in the same Windows boot."""
+    stamp = folder / "last-boot.txt"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters") as key:
+            current = str(winreg.QueryValueEx(key, "BootId")[0])
+        folder.mkdir(parents=True, exist_ok=True)
+        if stamp.exists() and stamp.read_text(encoding="ascii") == current:
+            return False
+        stamp.write_text(current, encoding="ascii")
+    except (OSError, UnicodeError):
+        # Some Windows installations do not publish BootId.
+        pass
+    return True
+
+
 def background_enabled():
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
@@ -46,7 +63,7 @@ WM_LBUTTONUP, WM_RBUTTONUP = 0x202, 0x205
 WM_ICON, WM_OPEN, WM_NOTIFY = 0x8001, 0x8002, 0x8003
 ENDSESSION_LOGOFF = 0x80000000
 NIF_BASIC, NIF_INFO = 0x7, 0x10
-MENU = ((1, "打开 SIM Deck"), (2, "重启 5G 模块"), (3, "退出"))
+MENU = (("打开 SIM Deck", "open", False), ("设置…", "settings", False), None, ("退出 SIM Deck", "quit", False))
 
 
 class WndClass(ctypes.Structure):
@@ -107,6 +124,7 @@ class Tray:
     def __init__(self, icon, on_action, on_shutdown, visible):
         self.icon_path, self.on_action, self.on_shutdown = str(icon), on_action, on_shutdown
         self.visible = visible
+        self.rows, self.tip = MENU, TITLE
         self.message = ""
         self.hwnd = None
         self.ready = threading.Event()
@@ -134,7 +152,7 @@ class Tray:
 
     def update(self, text=""):
         data = IconData(size=ctypes.sizeof(IconData), hwnd=self.hwnd, id=1, flags=NIF_BASIC, callback=WM_ICON,
-                        icon=self.icon, tip=TITLE)
+                        icon=self.icon, tip=self.tip)
         if not self.visible:
             self.shell.Shell_NotifyIconW(2, ctypes.byref(data))
             return
@@ -143,6 +161,12 @@ class Tray:
             data.info, data.info_title = text[:255], TITLE
         if not self.shell.Shell_NotifyIconW(1, ctypes.byref(data)):
             self.shell.Shell_NotifyIconW(0, ctypes.byref(data))
+
+    def publish(self, rows, tip):
+        self.rows = rows
+        if self.tip != tip:
+            self.tip = tip[:120]
+            self.user.PostMessageW(self.hwnd, WM_NOTIFY, 0, 0)
 
     def show(self, visible):
         self.visible = visible
@@ -158,13 +182,13 @@ class Tray:
 
     def handle(self, hwnd, message, wparam, lparam):
         if message == WM_QUERYENDSESSION:
-            if self.visible and not lparam & ENDSESSION_LOGOFF:
+            if self.visible and not lparam & (ENDSESSION_LOGOFF | 1):
                 # Windows shows this text and waits if the module needs over five seconds.
                 self.user.ShutdownBlockReasonCreate(hwnd, "正在关闭 5G 模块，请稍候…")
             return 1
         if message == WM_ENDSESSION:
             try:
-                if wparam and not lparam & ENDSESSION_LOGOFF:
+                if wparam and not lparam & (ENDSESSION_LOGOFF | 1):
                     self.on_shutdown()
             finally:
                 self.user.ShutdownBlockReasonDestroy(hwnd)
@@ -197,12 +221,20 @@ class Tray:
 
     def menu(self, hwnd):
         menu = self.user.CreatePopupMenu()
-        for number, label in MENU:
-            self.user.AppendMenuW(menu, 0, number, label)
+        actions = {}
+        for number, row in enumerate(self.rows, 1):
+            if row is None:
+                self.user.AppendMenuW(menu, 0x800, 0, None)
+                continue
+            label, action, checked = row
+            flags = (0x08 if checked else 0) | (0x01 if action is None else 0)
+            self.user.AppendMenuW(menu, flags, number, label.replace("&", "&&"))
+            if action is not None:
+                actions[number] = action
         point = w.POINT()
         self.user.GetCursorPos(ctypes.byref(point))
         self.user.SetForegroundWindow(hwnd)
         choice = self.user.TrackPopupMenu(menu, 0x100 | 0x80, point.x, point.y, 0, hwnd, None)
         self.user.DestroyMenu(menu)
-        if choice:
-            self.on_action({1: "open", 2: "restart", 3: "quit"}[choice])
+        if choice in actions:
+            self.on_action(actions[choice])

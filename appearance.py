@@ -87,3 +87,31 @@ def install_theme(root):
     style.layout("Card.TFrame", [("Deck.card", {"sticky":"nsew", "children":[
         ("Frame.padding", {"sticky":"nsew"})]})])
     style.configure("Card.TFrame", background=BG)
+
+
+def signal_icon(master, bars):
+    def paint(draw, w, h):
+        for i in range(4):
+            x = w * i / 4
+            top = h * (.68 - i * .22)
+            draw.rounded_rectangle((x, top, x + w * .18, h - 1), w * .05,
+                                   fill=TEXT if i < bars else "#d7d9df")
+    return artwork(master, 32, 21, paint)
+
+
+def setting_icon(master, kind, color):
+    def paint(draw, w, h):
+        draw.rounded_rectangle((0, 0, w-1, h-1), w*.24, fill=color)
+        line = max(2, round(w*.075))
+        if kind == "power":
+            draw.arc((w*.22,h*.22,w*.78,h*.79), -57, 237, fill="white", width=line)
+            draw.line((w*.5,h*.14,w*.5,h*.51), fill="white", width=line)
+        elif kind == "port":
+            draw.rounded_rectangle((w*.18,h*.29,w*.82,h*.71), w*.09, outline="white", width=line)
+            for x in (.36,.5,.64):
+                draw.ellipse((w*(x-.04),h*.46,w*(x+.04),h*.54),fill="white")
+        else:
+            for i in range(4):
+                x = w*(.2+i*.165)
+                draw.rounded_rectangle((x,h*(.61-i*.13),x+w*.105,h*.77), w*.035,fill="white")
+    return artwork(master, 30, 30, paint)

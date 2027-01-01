@@ -213,22 +213,43 @@ def module_ports():
             if (port.vid, port.pid) == (0x2C7C, 0x0900) and not IGNORED_PORT.search(port.description or "")}
 
 
-def restart_module(timeout=30):
+def restart_module(timeout=30, verify=False):
     """Ask the module to reboot itself. This does not switch off USB power."""
     deadline = time.monotonic() + timeout
     while True:
         # During a disconnect loop the port exists for only a few seconds at a time.
-        for port in sorted(module_ports()):
+        ports = module_ports()
+        if len(ports) > 1:
+            return False
+        for port in ports:
             try:
+                if verify:
+                    with AtLink(port) as candidate:
+                        if not supports_cellular_switch(candidate):
+                            continue
+                        try:
+                            candidate.command("AT+CFUN=1,1", timeout=2)
+                            return True
+                        except (CardError, OSError):
+                            # Loss of the port is also possible on a successful reboot.
+                            return False
                 with serial.Serial(port, 115200, timeout=0.1, write_timeout=1) as link:
-                    link.write(b"AT+CFUN=1,1\r")
+                    # After a write the port can disappear before OK. Never send a second reboot.
+                    try:
+                        link.write(b"AT+CFUN=1,1\r")
+                    except (serial.SerialException, OSError):
+                        return False
                     reply = b""
                     until = time.monotonic() + 1.5
                     while time.monotonic() < until and b"ERROR" not in reply:
-                        reply += link.read(256)
+                        try:
+                            reply += link.read(256)
+                        except (serial.SerialException, OSError):
+                            return False
                         if b"\r\nOK\r\n" in reply:
                             return True
-            except (serial.SerialException, OSError):
+                    return False
+            except (CardError, serial.SerialException, OSError):
                 pass
         if time.monotonic() >= deadline:
             return False

@@ -83,6 +83,8 @@ class Manager:
         self.root, self.backend = root, backend
         self.endpoint, self.on_close = endpoint, on_close
         self.events = queue.Queue()
+        self.at_lock = threading.Lock()
+        self.on_update = lambda: None
         self.eid = None
         self.profiles = []
         self.images = []
@@ -349,11 +351,13 @@ class Manager:
 
         def work():
             try:
-                result = task()
+                with self.at_lock:
+                    result = task()
                 self.events.put((self.finished, (complete, result, None)))
             except Exception as exc:
                 self.events.put((self.finished, (None, None, exc)))
 
+        self.on_update()
         threading.Thread(target=work, daemon=True).start()
 
     def poll(self):
@@ -383,6 +387,7 @@ class Manager:
         else:
             complete(result)
         self.update_buttons()
+        self.on_update()
 
     def refresh(self):
         if self.busy:
@@ -480,6 +485,7 @@ class Manager:
             messagebox.showwarning("修改名称", str(exc), parent=self.root)
             return
         self.show_profiles((self.eid, self.profiles), profile["iccid"])
+        self.on_update()
         self.status.set("显示名称已保存。")
 
     def switch(self):

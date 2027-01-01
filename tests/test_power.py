@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +104,42 @@ class PowerTest(unittest.TestCase):
         self.assertIn("搜索", self.steps[0])
         self.assertFalse(self.state.power["closed"])
 
+    def test_startup_reboots_once_before_dial(self):
+        self.assertTrue(power.close_module(self.state, self.card))
+        self.module.log.clear()
+        self.drops.return_value = {"1", "2", "3"}
+        def restart(*args, **kwargs):
+            self.assertEqual(self.module.mode, 2)
+            self.module.log.append("reboot")
+            self.module.radio = 1
+            return True
+        self.reboot.side_effect = restart
+        self.assertIsNone(power.open_module(self.engine, Mock(), boot=True))
+        self.reboot.assert_called_once_with(45, verify=True)
+        self.assertEqual(self.module.log, ["reboot", "AT+QNETDEVCTL=1,3,1"])
+
+    def test_boot_without_ack_does_not_repeat_or_enable_disabled_data(self):
+        self.module.mode = 2
+        self.reboot.return_value = False
+        self.assertIn("重启确认", power.open_module(self.engine, Mock(), boot=True))
+        self.reboot.assert_called_once()
+        self.assertFalse(self.module.log)
+
+    def test_unsaved_or_unidentified_card_never_gets_data(self):
+        self.module.mode = 2
+        self.state.remember_data("", "", True, closed=True)
+        self.assertIn("不同", self.boot())
+        self.assertFalse(self.module.log)
+        self.state.remember_data(self.card.eid, self.card.iccid, True, closed=False)
+        self.assertIsNone(self.boot())
+        self.assertFalse(self.module.log)
+
+    def test_failed_disconnect_does_not_turn_off_radio_first(self):
+        with patch("power.set_cellular", side_effect=CardError("busy")):
+            self.assertFalse(power.close_module(self.state, self.card, timeout=1))
+        self.assertEqual(self.module.radio, 1)
+        self.assertTrue(self.state.power["data"])
+
     def test_data_turned_off_by_the_user_stays_off(self):
         self.module.mode = 2
         self.assertTrue(power.close_module(self.state, self.card))
@@ -170,7 +207,8 @@ class ShutdownTest(unittest.TestCase):
     def test_only_in_this_mode_and_never_during_card_work(self, close, ports, log):
         def shutdown(keep_running, details=None, restarting=False):
             Deck.windows_shutdown(SimpleNamespace(keep_running=keep_running, details=details, restarting=restarting,
-                                                  cards=[], engine=SimpleNamespace(state=None)))
+                                                  cards=[], engine=SimpleNamespace(state=None), switching=False,
+                                                  maintaining=False, at_lock=threading.Lock()))
         shutdown(False)
         shutdown(True, SimpleNamespace(busy=True))
         shutdown(True, restarting=True)

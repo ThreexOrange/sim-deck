@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from cellular import Radio
 from discovery import CardEntry, Endpoint, Probe, RetryNote
 from sim_deck import Deck, QUIET_TICKS
 
@@ -26,7 +27,7 @@ class QuietRefreshTest(unittest.TestCase):
 
 class RestartButtonTest(unittest.TestCase):
     def deck(self, **state):
-        values = dict(scanning=False, restarting=False, details=None, root=Mock(), events=Mock(), buttons=())
+        values = dict(scanning=False, restarting=False, switching=False, ending=False, details=None, root=Mock(), events=Mock(), buttons=())
         deck = Mock(spec=Deck)
         for name, value in {**values, **state}.items():
             setattr(deck, name, value)
@@ -62,16 +63,24 @@ class StatusTest(unittest.TestCase):
         self.deck.root, self.deck.events = Mock(), Mock()
         for name in ("search_label", "summary", "items"):
             setattr(self.deck, name, Mock())
+        self.deck.generation = 1
+        self.deck.deferred = None
+        self.deck.radio = Radio()
         self.deck.buttons = ()
         self.deck.cards = []
         self.deck.recheck = self.deck.drop_warning = False
         self.deck.scanning = self.deck.probing = True
 
     def deliver(self, kind, payload):
+        if kind == "result":
+            payload = (*payload, Radio())
+        if kind == "probe":
+            payload = (self.deck.generation, payload)
         self.deck.events.get_nowait.return_value = (kind, payload)
         Deck.poll(self.deck)
 
-    def test_failure_is_rechecked_until_site_answers(self):
+    @patch("sim_deck.log")
+    def test_failure_is_rechecked_until_site_answers(self, log):
         self.deliver("result", ([], RetryNote("暂时无法访问")))
         self.assertTrue(self.deck.recheck)
         self.deliver("probe", Probe(False, "连接超时"))
@@ -79,12 +88,15 @@ class StatusTest(unittest.TestCase):
         self.deck.show_status.reset_mock()
         self.deliver("probe", Probe(True, "连接耗时 150 毫秒"))
         self.assertFalse(self.deck.recheck)
-        self.assertIn("已恢复", self.deck.show_status.call_args.args[0])
+        self.assertIn("已恢复", log.call_args.args[1])
+        self.assertTrue(self.deck.probe.reached)
 
     def test_late_probe_does_not_replace_a_newer_result(self):
         self.deliver("result", ([], "蜂窝数据开关已关闭。"))
         self.deck.show_status.reset_mock()
-        self.deliver("probe", Probe(True))
+        self.deck.generation += 1
+        self.deck.events.get_nowait.return_value = ("probe", (1, Probe(True)))
+        Deck.poll(self.deck)
         self.deck.show_status.assert_not_called()
 
     @patch("sim_deck.threading.Thread")

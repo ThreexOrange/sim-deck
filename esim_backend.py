@@ -283,21 +283,26 @@ def registered(card):
     return False
 
 
-def signal_text(card):
-    """Reference signal power from the standard AT+CESQ report, or an empty string."""
+def signal_levels(card):
+    """Return only measured RSRP values. 255 indicates no measurement."""
     try:
         values = [int(v) for v in card.command("AT+CESQ", "+CESQ:", timeout=2).split(",")]
     except (CardError, ValueError):
-        return ""
+        return ()
     levels = []
     if len(values) >= 6 and 0 <= values[5] <= 97:
         levels.append(("4G", values[5] - 141))
     if len(values) >= 9 and 0 <= values[7] <= 126:
         levels.append(("5G", values[7] - 157))
+    return tuple(levels)
+
+
+def signal_text(card):
+    levels = signal_levels(card)
     if not levels:
         return ""
-    weak = "，偏弱" if max(level for _, level in levels) < -110 else ""
-    return "信号 " + " / ".join(f"{name} {level} dBm" for name, level in levels) + weak
+    weak = "，偏弱" if max(db for _, db in levels) < -110 else ""
+    return "信号 " + " / ".join(f"{kind} {db} dBm" for kind, db in levels) + weak
 
 
 def cellular_enabled(card):
@@ -529,6 +534,10 @@ class Lpac:
             raise CardError("套餐或蜂窝数据状态已变化，请刷新后重新选择。")
         if target not in {p["iccid"] for p in profiles}:
             raise CardError("套餐已变化，请刷新。")
+        if expected_active:
+            current = card.command("AT+QCCID", "+QCCID:", timeout=2).strip('"').rstrip("Ff")
+            if current != expected_active.rstrip("Ff"):
+                raise CardError("模块当前使用的套餐已改变，请刷新后重试。")
         turn_on = not (expected_data and expected_active == target)
         if expected_data:
             set_cellular(card, False)
